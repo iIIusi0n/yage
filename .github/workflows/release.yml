@@ -1,0 +1,65 @@
+name: Release
+# A version tag builds the server into a draft release. Test the draft on a Gaudi2, then publish it by hand.
+# A manual run only checks that the build works.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      LIBCLANG_PATH: /usr/lib/llvm-18/lib
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check that the tag names the version
+        if: github.ref_type == 'tag'
+        run: grep -qxF "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Unpack the Gaudi SDK
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy libclang-18-dev
+          cd "$(mktemp -d)"
+          cat > sums <<'EOF'
+          7237958be81ecd54139b9e4bcad1ebdb628fcd54a4052aa5bf0d20669c2f0501  habanalabs-graph_1.24.2-481_amd64.deb
+          967629e7f4e80bc9d6c77d913a2f1602a9d164d9e614e30c622f87bbee46da38  habanalabs-thunk_1.24.2-481_all.deb
+          b42a8075ed7706de646e8638df53783d537a3d924c7906f408d3fec82548d0c6  habanalabs-tools_1.24.2-481_amd64.deb
+          EOF
+          while read -r _ deb; do
+            curl -fsS --retry 3 -O "https://repositories.intel.com/gaudisw/debian/noble/pool/main/h/${deb%%_*}/$deb"
+          done < sums
+          sha256sum -c sums
+          for deb in *.deb; do sudo dpkg-deb -x "$deb" /; done
+      - name: Build
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+          rustup override set 1.100.1
+          cargo install --locked bindgen-cli --version 0.73.2
+          scripts/build.sh
+      - name: Package
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+          name="yage-$version-x86_64-linux"
+          mkdir -p "dist/$name"
+          cp target/release/yage target/release/libyage_kernels.so LICENSE README.md "dist/$name/"
+          python3 scripts/notices.py > "dist/$name/THIRD-PARTY.txt"
+          cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "dist/$name/RUST-LIBRARY.html"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          cd dist
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          tar -tvf "$name.tar.gz"
+      - name: Create the draft release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --draft --prerelease --verify-tag --title "Yage ${GITHUB_REF_NAME#v}" \
+            --notes "Built with SynapseAI 1.24.2. Requires a Gaudi2 with the Intel Gaudi software 1.24.2, which has its own license." \
+            dist/*.tar.gz dist/*.sha256

@@ -66,6 +66,15 @@ time each, and of several prompts the one with the least left goes first
 The cache pages (256 with four slots) are shared by the running requests and the prefix cache; a prompt that needs
 more than the running requests leave waits for them.
 
+## Release
+
+1. Set `version` in `Cargo.toml`, then commit and push it.
+2. Push a tag with the same version: `git tag v0.1.0-alpha.1 && git push origin v0.1.0-alpha.1`. The `Release`
+   workflow builds the server and its kernel library with SynapseAI 1.24.2 and attaches them to a draft release.
+3. Test the draft on a Gaudi2, then publish it by hand. CI has no Gaudi2.
+
+The archive must not contain Intel Gaudi software. `scripts/notices.py` collects the licenses of the software it does contain.
+
 ## Tests and benchmarks
 
 Run on the Gaudi host after the release build, from the repository root. Each example's header gives its arguments.
