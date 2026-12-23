@@ -38,9 +38,8 @@ Yage also found a hidden key in a prompt of 1,048,410 tokens. The [status page](
 ## Requirements
 
 - A Linux host with one Gaudi2 (HL-225). The tested host had 64 GiB of RAM.
-- 60 GiB of free disk space for the model, and more space for the build
-- SynapseAI 1.24.2 with its headers and `tpc-clang`
-- GCC, libclang and Rust 1.100.1 with rustfmt
+- 60 GiB of free disk space for the model
+- SynapseAI 1.24.2
 - The [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/en/guides/cli)
 
 ## Start the server
@@ -54,17 +53,18 @@ Yage also found a hidden key in a prompt of 1,048,410 tokens. The [status page](
    hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --revision 9cd610c3f4de49ebdaed5ca745acee74757713d6 --local-dir "$MODEL"
    ```
 
-3. Build the server. If the build cannot find libclang, set `LIBCLANG_PATH` to its directory.
+3. Download the server.
 
    ```bash
-   cargo install --locked bindgen-cli --version 0.73.2
-   scripts/build.sh
+   curl -LO https://github.com/iIIusi0n/yage/releases/download/v0.1.0-alpha.1/yage-0.1.0-alpha.1-x86_64-linux.tar.gz
+   tar xzf yage-0.1.0-alpha.1-x86_64-linux.tar.gz
+   cd yage-0.1.0-alpha.1-x86_64-linux
    ```
 
-4. Start the server. Wait for the message `serving on`. This can take 5 minutes.
+4. Start the server. Wait for the message `serving on`. This can take more than 10 minutes.
 
    ```bash
-   target/release/yage --model "$MODEL"
+   ./yage --model "$MODEL"
    ```
 
 5. Send a request from a second terminal.
@@ -75,7 +75,21 @@ Yage also found a hidden key in a prompt of 1,048,410 tokens. The [status page](
      -d '{"messages": [{"role": "user", "content": "What is 27 plus 15?"}]}'
    ```
 
-To see all options, run `target/release/yage --help`.
+To see all options, run `./yage --help`.
+
+## Build from source
+
+You also need the SynapseAI headers, `tpc-clang`, GCC, libclang, and Rust 1.100.1 with rustfmt.
+If the build cannot find libclang, set `LIBCLANG_PATH` to its directory.
+
+```bash
+git clone https://github.com/iIIusi0n/yage.git
+cd yage
+cargo install --locked bindgen-cli --version 0.73.2
+scripts/build.sh
+```
+
+The server is then `target/release/yage`.
 
 ## Limits
 
