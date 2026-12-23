@@ -1,0 +1,16 @@
+[package]
+name = "synapse-sys"
+description = "Raw FFI bindings to the SynapseAI C API (libSynapse)"
+links = "Synapse"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# bindgen copies indented C API documentation verbatim. Those snippets are C, not Rust.
+doctest = false
+
+[lints]
+workspace = true

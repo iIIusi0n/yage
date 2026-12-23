@@ -1,0 +1,19 @@
+[package]
+name = "tokenizer"
+description = "tekken byte-level BPE and the mistral v15 chat format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.22"
+fancy-regex = "0.14"
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,24 @@
+name: Source checks
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
+      - run: rustup override set 1.100.1
+      - name: Check Rust formatting without the Gaudi SDK
+        run: git ls-files -z "crates/*.rs" ":!crates/synapse-sys/src/bindings.rs" ":!crates/yage-kernels/src/glue/ffi.rs" | xargs -0 rustfmt --check --edition 2024 --config skip_children=true
+      - name: Lint and test the portable crates
+        run: |
+          cargo clippy --locked -p checkpoint -p tokenizer --all-targets -- -D warnings
+          cargo test --locked -p checkpoint -p tokenizer
+      - name: Check build and verification scripts
+        run: |
+          for script in scripts/*.sh; do bash -n "$script"; done
+          python3 -m compileall -q scripts/server

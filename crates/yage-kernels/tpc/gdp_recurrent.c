@@ -1,0 +1,188 @@
+// GDP core, token by token (docs/nemochonk/notes/gdp.md §4-6; design in docs/KERNELS.md), fused with the output gate
+// and group RMSNorm. Per head h and token t, with the FP32 state S [64 (v), 128 (k)] and the gates of gdp_conv.c:
+//   S *= alpha;  for j in 0..3: k = l2norm(k_j); S += beta_j (v_j - S k) k^T
+//   o = bf16(S (l2norm(q) / sqrt(128)))
+//   x = o * silu(gate);  out = bf16(x * rsqrt(mean(x^2) + eps) * norm)       (per head, 64 channels)
+// l2norm(x) = x * rsqrt(sum(x^2) + 1e-6), applied as a factor after each dot with the raw BF16 key.
+// A token's four passes (decay, three updates) share one copy of the code: decode runs this kernel cold. Nothing in
+// the token loop is a scalar load (those block for about 45 cycles each).
+// Tensors (TPC order): qkv bf16 [C, W, B] (conv output: q at h*128, k_j at 128H + h*384 + j*128, v_j at
+// 512H + h*192 + j*64); proj bf16 [P, W, B] (the gate at gate_col + h*64); gates f32 [192, W, B] (alpha at ALPHA + h,
+// beta_j at H + 3h + j); norm bf16 [H * 64]; slots i32 [2, B] (the slot read, the first slot written);
+// state f32 [64, 128, H, S] (S^T: 64 value lanes per key column; the same memory as `updated`);
+// out bf16 [H * 64, W, B]; updated f32 [64, 128, H, S] (the states after each of the window's last
+// K = min(W, snapshots) tokens, in slots first, first + 1, ...; a member reads its head before writing).
+// Scalars: gate_col, eps, snapshots. Index space: [H, B].
+#include "common.h"
+#include "silu.h"
+
+#define DK 128
+#define DV 64
+#define QK_EPS 1e-6f
+#define Q_SCALE 0.08838834764831845f
+// The column of alpha in the gates (src/gdp.rs ALPHA).
+#define ALPHA 128
+
+// The head's state (one row of 64 value lanes per key column) and the last pass's key broadcasts.
+__local__ float64 cols[DK];
+__local__ float64 keys[DK];
+
+// An undefined vector, as the income of a shuffle that writes every lane: the compiler then needs no copy of the
+// shuffled source (SHUFFLE reads its destination).
+static inline float64 undefined(void)
+{
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wuninitialized"
+    float64 x;
+    return x;
+#pragma clang diagnostic pop
+}
+
+// Lane `mask` selects (0..15) of dual group D of x, in every lane.
+#define BROADCAST(x, mask, D)                                                                                          \
+    v_f32_mov_dual_group_all_b(v_f32_shuffle_b((x), (mask), 0, undefined()), 0xffffffff, (D), (D), (D), (D),           \
+                               MkWrA(3, 3, 3, 3), 0)
+
+// A BF16 row of 128 as f32: element 2i + p in lane i of v1 (p = 0) or v2 (p = 1).
+static inline float128 row128(tensor t, int e, int w, int b)
+{
+    const int5 c = {e, w, b, 0, 0};
+    return v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, t));
+}
+
+// rsqrt(sum of squares + 1e-6) of a row128, broadcast; lane order does not matter for the sum.
+static inline float64 inv_norm(float128 x)
+{
+    return yage_rsqrt(yage_lane_sum(v_f32_mac_b(x.v2, x.v2, x.v1 * x.v1)) + QK_EPS);
+}
+
+// 64 BF16 elements in linear lane order.
+static inline float64 row64(tensor t, int e, int w, int b)
+{
+    const int5 c = {e, w, b, 0, 0};
+    return yage_bf16_to_f32_linear(v_bf16_ld_tnsr_b(c, t)).v1;
+}
+
+// Element `lane` (0..2) of an f32 row from column e, in every lane.
+static inline float64 f32_at(tensor t, int e, int w, int b, int lane)
+{
+    const int5 c = {e, w, b, 0, 0};
+    return BROADCAST(v_f32_ld_tnsr_b(c, t), (uchar256)(unsigned char)(0x80 | lane), 0);
+}
+
+// Column i = 2 D + p of an iteration: k = 32 D + 2 l + p, element p of the key's pair 16 D + l.
+#define COL(i) (32 * ((i) >> 1) + 2 * l + ((i) & 1))
+#define LOAD(i)                                                                                                        \
+    float64 c##i = cols[COL(i)];                                                                                       \
+    const float64 k##i = keys[COL(i)];
+// MADD.X2 computes two adjacent columns with separate multipliers and FP32 addends.
+#define UPDATE_PAIR(i, j, D) \
+    const float64 d##i = v_f32_mov_dual_group_all_b(e0, 0xffffffff, D, D, D, D, MkWrA(3, 3, 3, 3), 0); \
+    const float64 d##j = v_f32_mov_dual_group_all_b(e1, 0xffffffff, D, D, D, D, MkWrA(3, 3, 3, 3), 0); \
+    { \
+        float128 pair; \
+        pair.v1 = c##i * scale; \
+        pair.v2 = c##j * scale; \
+        pair = v_f32_madd_x2_b(update, k##i, pair, k##j); \
+        c##i = pair.v1; \
+        c##j = pair.v2; \
+        float128 sums; \
+        sums.v1 = a##i; \
+        sums.v2 = a##j; \
+        sums = v_f32_madd_x2_b(pair, d##i, sums, d##j); \
+        a##i = sums.v1; \
+        a##j = sums.v2; \
+    }
+#define STORE(i)                                                                                                       \
+    cols[COL(i)] = c##i;                                                                                               \
+    keys[COL(i)] = d##i;
+
+// One pass over the columns: s = s * scale + u * key[k] with the last pass's key (scale 1, or u = 0 for the decay),
+// returns sum_k s * dot_key[k] and keeps dot_key's broadcasts for the next pass. An iteration takes eight columns,
+// one accumulator each; all loads come first and all stores last, so the columns overlap.
+static inline float64 pass(float128 dot_key, float64 scale, float64 u)
+{
+    float128 update;
+    update.v1 = u;
+    update.v2 = u;
+    float64 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    for (int l = 0; l < 16; ++l) {
+        const uchar256 mask = (uchar256)(unsigned char)(0x80 | ((l & 8) << 2) | (l & 7));
+        LOAD(0) LOAD(1) LOAD(2) LOAD(3) LOAD(4) LOAD(5) LOAD(6) LOAD(7)
+        const float64 e0 = v_f32_shuffle_b(dot_key.v1, mask, 0, undefined());
+        const float64 e1 = v_f32_shuffle_b(dot_key.v2, mask, 0, undefined());
+        UPDATE_PAIR(0, 1, 0)
+        UPDATE_PAIR(2, 3, 1)
+        UPDATE_PAIR(4, 5, 2)
+        UPDATE_PAIR(6, 7, 3)
+        STORE(0) STORE(1) STORE(2) STORE(3) STORE(4) STORE(5) STORE(6) STORE(7)
+    }
+    return ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+}
+
+void main(tensor qkv, tensor proj, tensor gates, tensor norm, tensor slots, tensor state, tensor out, tensor updated,
+          int gate_col, float eps, int snapshots)
+{
+    const int5 start = get_index_space_offset();
+    const int5 end = start + get_index_space_size();
+    const int heads = get_dim_size(norm, 0) / DV;
+    const int window = get_dim_size(qkv, 1);
+    const int k_col = heads * DK;
+    const int v_col = heads * DK * 4;
+
+    for (int b = start[1]; b < end[1]; ++b) {
+        const int5 bc = {0, b, 0, 0, 0};
+        const int slot = s_i32_ld_g((__global__ int*)gen_addr(bc, slots));
+        const int5 fc = {1, b, 0, 0, 0};
+        const int first = s_i32_ld_g((__global__ int*)gen_addr(fc, slots));
+        const int kept = window - (snapshots < window ? snapshots : window);
+        for (int h = start[0]; h < end[0]; ++h) {
+            const int q = h * DK;
+            const int k0 = k_col + h * 3 * DK;
+            const int v0 = v_col + h * 3 * DV;
+            const int beta0 = heads + 3 * h;
+            int5 sc = {0, 0, h, slot, 0};
+            for (int k = 0; k < DK; ++k) {
+                sc[1] = k;
+                cols[k] = v_f32_ld_tnsr_b(sc, state);
+                keys[k] = 0.0f;
+            }
+            const int5 nc = {h * DV, 0, 0, 0, 0};
+            const float64 weight = yage_bf16_to_f32_linear(v_bf16_ld_tnsr_b(nc, norm)).v1;
+
+            for (int t = 0; t < window; ++t) {
+                float64 u = 0.0f;
+                float64 scale = f32_at(gates, ALPHA + h, t, b, 0);
+                float64 o = 0.0f;
+#pragma nounroll
+                for (int j = 0; j < 4; ++j) {
+                    const float128 key = row128(qkv, j < 3 ? k0 + j * DK : q, t, b);
+                    const float64 inv = inv_norm(key);
+                    const float64 dot = pass(key, scale, u);
+                    scale = 1.0f;
+                    if (j == 3) {
+                        o = dot * (inv * Q_SCALE);
+                        break;
+                    }
+                    const float64 beta = f32_at(gates, beta0, t, b, j);
+                    // S += beta (v - S k^) k^T = (beta (v - S k^) inv) k^T with the raw key k.
+                    u = ((row64(qkv, v0 + j * DV, t, b) - (dot * inv)) * beta) * inv;
+                }
+
+                const float64 z = row64(proj, gate_col + h * DV, t, b);
+                const float64 x = yage_round_bf16(o) * (z * yage_gdp_sigmoid(z));
+                const float64 variance = yage_lane_sum(x * x) * (1.0f / DV);
+                const float64 y = (x * yage_rsqrt(variance + eps)) * weight;
+                const int5 oc = {h * DV, t, b, 0, 0};
+                v_bf16_st_tnsr_partial(oc, out, yage_f32_to_bf16_lo64(y), 63, 0);
+                if (t >= kept) {
+                    int5 uc = {0, 0, h, first + t - kept, 0};
+                    for (int k = 0; k < DK; ++k) {
+                        uc[1] = k;
+                        v_f32_st_tnsr(uc, updated, cols[k]);
+                    }
+                }
+            }
+        }
+    }
+}

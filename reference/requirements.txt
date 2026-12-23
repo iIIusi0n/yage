@@ -1,0 +1,5 @@
+# torch: install the CPU wheel separately (see README.md)
+safetensors
+numpy
+mistral-common[image]>=2.0.0rc1
+pytest

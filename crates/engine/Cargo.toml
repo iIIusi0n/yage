@@ -1,0 +1,30 @@
+[package]
+name = "engine"
+description = "Generation on the device: the model runner, sampling and the request loop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Failures on request, for tests of the failure paths: see `src/failpoints.rs`.
+failpoints = []
+
+[dependencies]
+blake3 = "1"
+bytemuck = "1"
+checkpoint = { path = "../checkpoint" }
+half = { version = "2", features = ["bytemuck"] }
+hpu.workspace = true
+nemochonk = { path = "../nemochonk" }
+rand = { version = "0.9", features = ["small_rng"] }
+thiserror.workspace = true
+tokenizer = { path = "../tokenizer" }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+serde_json = "1"
+yage-kernels = { path = "../yage-kernels" }

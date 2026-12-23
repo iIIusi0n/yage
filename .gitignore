@@ -1,0 +1,8 @@
+/target
+__pycache__/
+.venv/
+*.o
+.pytest_cache/
+.ruff_cache/
+/crates/synapse-sys/src/bindings.rs
+/crates/yage-kernels/src/glue/ffi.rs

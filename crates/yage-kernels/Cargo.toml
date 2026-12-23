@@ -1,0 +1,21 @@
+[package]
+name = "yage-kernels"
+description = "Yage's TPC kernels: TPC-C sources, the Synapse glue library that serves them, graph builders and CPU references"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# cdylib: the kernel library Synapse loads through GC_KERNEL_PATH. rlib: graph builders and references for hosts.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+hpu.workspace = true
+thiserror.workspace = true
+bytemuck = { version = "1", features = ["derive"] }
+half = { version = "2", features = ["bytemuck"] }
+
+[lints]
+workspace = true

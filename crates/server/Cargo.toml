@@ -1,0 +1,31 @@
+[package]
+name = "server"
+description = "Yage's OpenAI-compatible HTTP server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "yage"
+path = "src/main.rs"
+
+[features]
+failpoints = ["engine/failpoints"]
+
+[dependencies]
+axum = "0.8"
+base64 = "0.22"
+engine = { path = "../engine" }
+futures-util = "0.3"
+rand = "0.9"
+serde = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+tokenizer = { path = "../tokenizer" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+yage-kernels = { path = "../yage-kernels" }
+
+[lints]
+workspace = true

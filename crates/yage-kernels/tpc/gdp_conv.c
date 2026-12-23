@@ -1,0 +1,211 @@
+// GDP front: the short convolution and the gates (design in docs/KERNELS.md).
+// Convolution, depthwise, width 4, no bias, summed in FP32 in tap order, silu(a) = a / (1 + exp(-a)):
+//   out[t, c] = bf16(silu(x[t-3, c] w[0, c] + x[t-2, c] w[1, c] + x[t-1, c] w[2, c] + x[t, c] w[3, c]))
+// Rows before the window come from the conv state. The state after each of the window's last K = min(W, snapshots)
+// tokens (its last three raw rows) goes to slots first, first + 1, ..., so a sequence can resume after any of them.
+// Gates in FP32 from the BF16 logits (decay logits [0, H), beta logits [H, 4H)):
+//   gates[ALPHA + h]  = alpha = exp(-exp(A_log[h]) * softplus(decay_logit[h] + dt_bias[h]))   (softplus threshold 20)
+//   gates[H + 3h + j] = beta  = sigmoid(beta_logit[3h + j])
+// Tensors (TPC order): x bf16 [Cx, W, B] (channels [0, C) are q|k|v, [logit_col, logit_col + 4H) the logits);
+// weight bf16 [C, 4] (column 3 multiplies the current token); slots i32 [2, B] (the slot read, the first slot
+// written); state bf16 [C, 3, S] (raw rows t-3, t-2, t-1; the same memory as `updated`); a_log, dt_bias f32 [H];
+// out bf16 [C, W, B]; gates f32 [192, W, B] (4H <= 128); updated bf16 [C, 3, S]. Scalars: logit_col, snapshots.
+// Index space: [C / 128 + 3, ceil(W / TILE), B]: member (g, u, b) convolves channels [128 g, 128 g + 128) of token
+// tile u of sequence b, or for g = C / 128 + p computes gate part p. Token tile 0's members read the conv state and
+// write the snapshots: the read slot may be among the written ones, so a member's own loads come before its stores.
+#include "common.h"
+#include "silu.h"
+
+// The convolution rounds directly to BF16. Approximate exp(-x) on a reduced interval
+// with a degree-seven polynomial, then use three Newton steps for the reciprocal.
+// This can change the rounded result by one BF16 ULP. Gates retain the FP32 sigmoid.
+static inline float64 conv_silu(float64 x)
+{
+    const float64 z = v_f32_max_b(v_f32_min_b(-x, 92.0f), -18.0f);
+    const float64 rint = v_f32_mac_b(z, 1.4426950408889634f, 12582912.0f);
+    const float64 n = rint - 12582912.0f;
+    const float64 r = v_f32_mac_b(n, -0.69314718056f, z);
+    float64 p = v_f32_mac_b(r, 1.0f / 5040, 1.0f / 720);
+    p = v_f32_mac_b(r, p, 1.0f / 120);
+    p = v_f32_mac_b(r, p, 1.0f / 24);
+    p = v_f32_mac_b(r, p, 1.0f / 6);
+    p = v_f32_mac_b(r, p, 0.5f);
+    p = v_f32_mac_b(r, p, 1.0f);
+    p = v_f32_mac_b(r, p, 1.0f);
+    // Scale numerator and denominator by 1/256 to keep the negative tail in range.
+    const float64 scale = as_float64((as_uint64(rint) + 119u) << 23);
+    const float64 d = v_f32_mac_b(scale, p, 1.0f / 256);
+    float64 inv = as_float64((int64)0x7ef311c3 - as_int64(d));
+    inv *= v_f32_mac_b(-d, inv, 2.0f);
+    inv *= v_f32_mac_b(-d, inv, 2.0f);
+    inv *= v_f32_mac_b(-d, inv, 2.0f);
+    return v_f32_sel_less_f32_b(x, -92.0f, 0.0f, (x * (1.0f / 256)) * inv);
+}
+
+#define TILE 32
+// The column of alpha in the gates (src/gdp.rs ALPHA).
+#define ALPHA 128
+
+// Gate part `part` of tokens [t0, t1) of sequence b: 0 alpha, 1 and 2 the sigmoid of logits [0, 64) and [64, 128),
+// in linear lane order (lane = logit index).
+static inline void gates_of(tensor x, tensor a_log, tensor dt_bias, tensor gates, int logit_col, int part, int t0,
+                            int t1, int b)
+{
+    const int5 hc = {0, 0, 0, 0, 0};
+    // Lanes past H read the tensors' zero padding; their results are discarded.
+    const float64 rate = part == 0 ? -yage_exp(v_f32_ld_tnsr_b(hc, a_log)) : 0.0f;
+    const float64 bias = v_f32_ld_tnsr_b(hc, dt_bias);
+    const int from = part == 2 ? 64 : 0;
+    for (int t = t0; t < t1; ++t) {
+        int5 c = {logit_col + from, t, b, 0, 0};
+        const float64 logits = yage_bf16_to_f32_linear(v_bf16_ld_tnsr_b(c, x)).v1;
+        float64 g;
+        if (part == 0) {
+            const float64 decay = rate * yage_softplus(logits + bias);
+            const float64 alpha = yage_exp(decay);
+            // Lanes 0..31 (128..159): alpha; lanes 32..63 (160..191): log_decay for chunked prefill.
+            g = v_f32_mov_dual_group_all_b(decay, 0xffffffff, 0, 0, 0, 1, MkWrA(0, 0, 3, 3), alpha);
+            c[0] = ALPHA;
+        } else {
+            g = yage_gdp_sigmoid(logits);
+            c[0] = from;
+        }
+        v_f32_st_tnsr(c, gates, g);
+    }
+}
+
+// One output row: silu of the taps' products summed in FP32 in tap order (BF16 products are exact in FP32).
+static inline bfloat128 conv_row(bfloat128 r0, bfloat128 r1, bfloat128 r2, bfloat128 r3, bfloat128 w0, bfloat128 w1,
+                                 bfloat128 w2, bfloat128 w3)
+{
+    float128 acc = v_bf16_mul_acc32_b(r0, w0);
+    acc = v_bf16_mac_acc32_b(r1, w1, acc, (e_no_negation) << 1);
+    acc = v_bf16_mac_acc32_b(r2, w2, acc, (e_no_negation) << 1);
+    acc = v_bf16_mac_acc32_b(r3, w3, acc, (e_no_negation) << 1);
+    acc.v1 = conv_silu(acc.v1);
+    acc.v2 = conv_silu(acc.v2);
+    return v_convert_f32_to_bf16_all_b(acc);
+}
+
+static inline bfloat128 load_row(tensor x, int c0, int t, int b)
+{
+    const int5 c = {c0, t, b, 0, 0};
+    return v_bf16_ld_tnsr_b(c, x);
+}
+
+void main(tensor x, tensor weight, tensor slots, tensor state, tensor a_log, tensor dt_bias, tensor out, tensor gates,
+          tensor updated, int logit_col, int snapshots)
+{
+    const int5 start = get_index_space_offset();
+    const int5 end = start + get_index_space_size();
+    const int window = get_dim_size(x, 1);
+    const int tiles = get_dim_size(out, 0) >> 7;
+    const int kept = window - (snapshots < window ? snapshots : window);
+
+    for (int b = start[2]; b < end[2]; ++b) {
+        for (int u = start[1]; u < end[1]; ++u) {
+            const int t0 = u * TILE;
+            const int t1 = t0 + TILE < window ? t0 + TILE : window;
+            for (int g = start[0]; g < end[0]; ++g) {
+                if (g >= tiles) {
+                    gates_of(x, a_log, dt_bias, gates, logit_col, g - tiles, t0, t1, b);
+                    continue;
+                }
+                const int c0 = g << 7;
+                int5 wc = {c0, 0, 0, 0, 0};
+                const bfloat128 w0 = v_bf16_ld_tnsr_b(wc, weight);
+                wc[1] = 1;
+                const bfloat128 w1 = v_bf16_ld_tnsr_b(wc, weight);
+                wc[1] = 2;
+                const bfloat128 w2 = v_bf16_ld_tnsr_b(wc, weight);
+                wc[1] = 3;
+                const bfloat128 w3 = v_bf16_ld_tnsr_b(wc, weight);
+
+                // Raw rows t0 - 3 .. t0 - 1: the conv state for tile 0 (rows t = -3, -2, -1), else the projection.
+                bfloat128 r0, r1, r2;
+                int first = 0;
+                if (u == 0) {
+                    const int5 bc = {0, b, 0, 0, 0};
+                    const int slot = s_i32_ld_g((__global__ int*)gen_addr(bc, slots));
+                    const int5 fc = {1, b, 0, 0, 0};
+                    first = s_i32_ld_g((__global__ int*)gen_addr(fc, slots));
+                    int5 sc = {c0, 0, slot, 0, 0};
+                    r0 = v_bf16_ld_tnsr_b(sc, state);
+                    sc[1] = 1;
+                    r1 = v_bf16_ld_tnsr_b(sc, state);
+                    sc[1] = 2;
+                    r2 = v_bf16_ld_tnsr_b(sc, state);
+                } else {
+                    r0 = load_row(x, c0, t0 - 3, b);
+                    r1 = load_row(x, c0, t0 - 2, b);
+                    r2 = load_row(x, c0, t0 - 1, b);
+                }
+                const bfloat128 s1 = r1, s2 = r2;
+
+                int t = t0;
+#ifndef YAGE_CONV_DECODE
+                for (; t + 3 < t1; t += 4) {
+                    const bfloat128 r3 = load_row(x, c0, t, b);
+                    const bfloat128 r4 = load_row(x, c0, t + 1, b);
+                    const bfloat128 r5 = load_row(x, c0, t + 2, b);
+                    const bfloat128 r6 = load_row(x, c0, t + 3, b);
+
+                    float128 a0 = v_bf16_mul_acc32_b(r0, w0);
+                    float128 a1 = v_bf16_mul_acc32_b(r1, w0);
+                    float128 a2 = v_bf16_mul_acc32_b(r2, w0);
+                    float128 a3 = v_bf16_mul_acc32_b(r3, w0);
+                    a0 = v_bf16_mac_acc32_b(r1, w1, a0, (e_no_negation) << 1);
+                    a1 = v_bf16_mac_acc32_b(r2, w1, a1, (e_no_negation) << 1);
+                    a2 = v_bf16_mac_acc32_b(r3, w1, a2, (e_no_negation) << 1);
+                    a3 = v_bf16_mac_acc32_b(r4, w1, a3, (e_no_negation) << 1);
+                    a0 = v_bf16_mac_acc32_b(r2, w2, a0, (e_no_negation) << 1);
+                    a1 = v_bf16_mac_acc32_b(r3, w2, a1, (e_no_negation) << 1);
+                    a2 = v_bf16_mac_acc32_b(r4, w2, a2, (e_no_negation) << 1);
+                    a3 = v_bf16_mac_acc32_b(r5, w2, a3, (e_no_negation) << 1);
+                    a0 = v_bf16_mac_acc32_b(r3, w3, a0, (e_no_negation) << 1);
+                    a1 = v_bf16_mac_acc32_b(r4, w3, a1, (e_no_negation) << 1);
+                    a2 = v_bf16_mac_acc32_b(r5, w3, a2, (e_no_negation) << 1);
+                    a3 = v_bf16_mac_acc32_b(r6, w3, a3, (e_no_negation) << 1);
+
+                    a0.v1 = conv_silu(a0.v1);
+                    a0.v2 = conv_silu(a0.v2);
+                    a1.v1 = conv_silu(a1.v1);
+                    a1.v2 = conv_silu(a1.v2);
+                    a2.v1 = conv_silu(a2.v1);
+                    a2.v2 = conv_silu(a2.v2);
+                    a3.v1 = conv_silu(a3.v1);
+                    a3.v2 = conv_silu(a3.v2);
+
+                    v_bf16_st_tnsr((int5){c0, t, b, 0, 0}, out, v_convert_f32_to_bf16_all_b(a0));
+                    v_bf16_st_tnsr((int5){c0, t + 1, b, 0, 0}, out, v_convert_f32_to_bf16_all_b(a1));
+                    v_bf16_st_tnsr((int5){c0, t + 2, b, 0, 0}, out, v_convert_f32_to_bf16_all_b(a2));
+                    v_bf16_st_tnsr((int5){c0, t + 3, b, 0, 0}, out, v_convert_f32_to_bf16_all_b(a3));
+                    r0 = r4;
+                    r1 = r5;
+                    r2 = r6;
+                }
+#endif
+                for (; t < t1; ++t) {
+                    const bfloat128 r3 = load_row(x, c0, t, b);
+                    const int5 oc = {c0, t, b, 0, 0};
+                    v_bf16_st_tnsr(oc, out, conv_row(r0, r1, r2, r3, w0, w1, w2, w3));
+                    r0 = r1;
+                    r1 = r2;
+                    r2 = r3;
+                }
+
+                // The conv state after each kept token t: its raw rows t - 2, t - 1, t, into slot first + t - kept.
+                if (u == 0) {
+                    for (int t = kept; t < window; ++t) {
+                        for (int k = 0; k < 3; ++k) {
+                            const int row = t - 2 + k;
+                            const bfloat128 v = row >= 0 ? load_row(x, c0, row, b) : (row == -1 ? s2 : s1);
+                            const int5 uc = {c0, k, first + t - kept, 0, 0};
+                            v_bf16_st_tnsr(uc, updated, v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

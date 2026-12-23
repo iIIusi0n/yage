@@ -1,0 +1,21 @@
+[package]
+name = "hpu"
+description = "Safe runtime for one Gaudi2 device on SynapseAI: device, memory, streams, graphs and recipes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+synapse-sys.workspace = true
+thiserror.workspace = true
+blake3 = "1"
+bytemuck = "1"
+tracing = "0.1"
+
+[dev-dependencies]
+half = { version = "2", features = ["bytemuck"] }
+
+[lints]
+workspace = true
