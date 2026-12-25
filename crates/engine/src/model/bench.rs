@@ -69,8 +69,8 @@ impl Model {
     pub fn time_draft(&mut self, rows: usize, position: usize, reps: u32) -> Result<f64> {
         self.fit(0, rows, position)?;
         let mut ms = 0.0;
-        for (draft, rows, position) in [(false, rows, position), (true, 1, position + rows - 1)] {
-            if draft || rows > 1 {
+        for (draft, rows, position) in [(false, rows - 1, position), (true, 1, position + rows - 1)] {
+            if draft || rows > 0 {
                 let entries = [Entry { seq: 0, token: 0, position }];
                 let key = (Kind::Mtp { draft }, self.shape(&entries, rows));
                 self.recipe(key)?;

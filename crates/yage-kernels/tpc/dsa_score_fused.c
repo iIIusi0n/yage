@@ -155,39 +155,58 @@ void main(tensor iq_f8, tensor w_eff, tensor index_cache, tensor index_scales, t
             // Both blocks are in the same physical page, including an odd partial tail.
             // Keep only the valid pairs in the top-k search below.
             int5 next = {0, 0, (base >> 8) + blk + 1, page, 0};
-            // Carry both key blocks and four query broadcasts across iterations. On Gaudi2
-            // this schedules the next loads alongside eight MACs without spilling accumulators.
+            // Carry both key blocks and four query broadcasts across iterations. Group all four `k` MACs ahead of
+            // all four `other` MACs so `ld_tnsr(other)` overlaps the `k` MACs and `ld_tnsr(k)` + `ld_g(q0..3)` overlap
+            // the `other` MACs: 8 bundles per dim, zero NOPs, zero spills.
             minifloat256 k = v_f8_ld_tnsr_b(kc, index_cache, SW_L0CS);
             minifloat256 other = v_f8_ld_tnsr_b(next, index_cache, SW_L0CS);
             minifloat256 q0 = v_f8_ld_g_inc_b(&qp0);
             minifloat256 q1 = v_f8_ld_g_inc_b(&qp1);
             minifloat256 q2 = v_f8_ld_g_inc_b(&qp2);
             minifloat256 q3 = v_f8_ld_g_inc_b(&qp3);
-#define SCORE_DIM()                                                                                                   \
-    do {                                                                                                              \
-        acc0 = v_f8_mac_acc32_b(k, q0, acc0, 0);                                                                      \
-        other0 = v_f8_mac_acc32_b(other, q0, other0, 0);                                                              \
-        acc1 = v_f8_mac_acc32_b(k, q1, acc1, 0);                                                                      \
-        other1 = v_f8_mac_acc32_b(other, q1, other1, 0);                                                              \
-        acc2 = v_f8_mac_acc32_b(k, q2, acc2, 0);                                                                      \
-        other2 = v_f8_mac_acc32_b(other, q2, other2, 0);                                                              \
-        acc3 = v_f8_mac_acc32_b(k, q3, acc3, 0);                                                                      \
-        other3 = v_f8_mac_acc32_b(other, q3, other3, 0);                                                              \
-    } while (0)
+            acc0 = v_f8_mac_acc32_b(k, q0, acc0, 0);
+            acc1 = v_f8_mac_acc32_b(k, q1, acc1, 0);
+            acc2 = v_f8_mac_acc32_b(k, q2, acc2, 0);
+            acc3 = v_f8_mac_acc32_b(k, q3, acc3, 0);
+            kc[1] += 1;
+            k = v_f8_ld_tnsr_b(kc, index_cache, SW_L0CS);
+            other0 = v_f8_mac_acc32_b(other, q0, other0, 0);
+            q0 = v_f8_ld_g_inc_b(&qp0);
+            other1 = v_f8_mac_acc32_b(other, q1, other1, 0);
+            q1 = v_f8_ld_g_inc_b(&qp1);
+            other2 = v_f8_mac_acc32_b(other, q2, other2, 0);
+            q2 = v_f8_ld_g_inc_b(&qp2);
+            other3 = v_f8_mac_acc32_b(other, q3, other3, 0);
+            q3 = v_f8_ld_g_inc_b(&qp3);
+            next[1] += 1;
             #pragma nounroll
-            for (int d = 0; d < 127; ++d) {
-                SCORE_DIM();
-                kc[1] += 1;
-                next[1] += 1;
-                k = v_f8_ld_tnsr_b(kc, index_cache, SW_L0CS);
+            for (int d = 1; d < 127; ++d) {
                 other = v_f8_ld_tnsr_b(next, index_cache, SW_L0CS);
+                acc0 = v_f8_mac_acc32_b(k, q0, acc0, 0);
+                acc1 = v_f8_mac_acc32_b(k, q1, acc1, 0);
+                acc2 = v_f8_mac_acc32_b(k, q2, acc2, 0);
+                acc3 = v_f8_mac_acc32_b(k, q3, acc3, 0);
+                kc[1] += 1;
+                k = v_f8_ld_tnsr_b(kc, index_cache, SW_L0CS);
+                other0 = v_f8_mac_acc32_b(other, q0, other0, 0);
                 q0 = v_f8_ld_g_inc_b(&qp0);
+                other1 = v_f8_mac_acc32_b(other, q1, other1, 0);
                 q1 = v_f8_ld_g_inc_b(&qp1);
+                other2 = v_f8_mac_acc32_b(other, q2, other2, 0);
                 q2 = v_f8_ld_g_inc_b(&qp2);
+                other3 = v_f8_mac_acc32_b(other, q3, other3, 0);
                 q3 = v_f8_ld_g_inc_b(&qp3);
+                next[1] += 1;
             }
-            SCORE_DIM();
-#undef SCORE_DIM
+            other = v_f8_ld_tnsr_b(next, index_cache, SW_L0CS);
+            acc0 = v_f8_mac_acc32_b(k, q0, acc0, 0);
+            acc1 = v_f8_mac_acc32_b(k, q1, acc1, 0);
+            acc2 = v_f8_mac_acc32_b(k, q2, acc2, 0);
+            acc3 = v_f8_mac_acc32_b(k, q3, acc3, 0);
+            other0 = v_f8_mac_acc32_b(other, q0, other0, 0);
+            other1 = v_f8_mac_acc32_b(other, q1, other1, 0);
+            other2 = v_f8_mac_acc32_b(other, q2, other2, 0);
+            other3 = v_f8_mac_acc32_b(other, q3, other3, 0);
             const yage_lin4 lin = yage_weighted_dots(acc0, acc1, acc2, acc3, we, unint_ctx);
             store_scores(index_scales, page, base, blk, len_in_slice, lane_id, lin);
             store_scores(index_scales, page, base, blk + 1, len_in_slice, lane_id,

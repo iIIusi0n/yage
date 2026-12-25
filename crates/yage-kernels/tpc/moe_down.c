@@ -20,13 +20,13 @@ static inline void store_partial(tensor out, int c0, int s, int j, int t, yage_a
     v_f32_st_tnsr(oc, out, acc.hi.v2);
 }
 
-void main(tensor a, tensor ids, tensor w, tensor scales, tensor out, int members)
+void main(tensor a, tensor ids, tensor w, tensor scales, tensor out, int members, int s0, int total_chunks)
 {
     const int m = get_index_space_offset()[0];
     const int groups = get_dim_size(out, 0) >> 8;
     const int chunks = get_dim_size(out, 1);
     const int slots = get_dim_size(ids, 0);
-    const int chunk = get_dim_size(a, 0) / chunks;
+    const int chunk = get_dim_size(a, 0) / total_chunks;
     const int units = groups * chunks * slots * get_dim_size(ids, 1);
     const int u0 = m * units / members;
     const int u1 = (m + 1) * units / members;
@@ -48,7 +48,7 @@ void main(tensor a, tensor ids, tensor w, tensor scales, tensor out, int members
             acc.lo = (float128){0};
             acc.hi = (float128){0};
         } else {
-            acc = yage_mxfp4_gemv256_range(a, (int5){0, j, t, 0, 0}, w, scales, c0, e, s * chunk, chunk);
+            acc = yage_mxfp4_gemv256_range(a, (int5){0, j, t, 0, 0}, w, scales, c0, e, (s0 + s) * chunk, chunk);
         }
         store_partial(out, c0, s, j, t, acc);
         if (++g == groups) {

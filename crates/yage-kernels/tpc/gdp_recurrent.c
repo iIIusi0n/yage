@@ -27,22 +27,6 @@
 __local__ float64 cols[DK];
 __local__ float64 keys[DK];
 
-// An undefined vector, as the income of a shuffle that writes every lane: the compiler then needs no copy of the
-// shuffled source (SHUFFLE reads its destination).
-static inline float64 undefined(void)
-{
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wuninitialized"
-    float64 x;
-    return x;
-#pragma clang diagnostic pop
-}
-
-// Lane `mask` selects (0..15) of dual group D of x, in every lane.
-#define BROADCAST(x, mask, D)                                                                                          \
-    v_f32_mov_dual_group_all_b(v_f32_shuffle_b((x), (mask), 0, undefined()), 0xffffffff, (D), (D), (D), (D),           \
-                               MkWrA(3, 3, 3, 3), 0)
-
 // A BF16 row of 128 as f32: element 2i + p in lane i of v1 (p = 0) or v2 (p = 1).
 static inline float128 row128(tensor t, int e, int w, int b)
 {
@@ -63,11 +47,11 @@ static inline float64 row64(tensor t, int e, int w, int b)
     return yage_bf16_to_f32_linear(v_bf16_ld_tnsr_b(c, t)).v1;
 }
 
-// Element `lane` (0..2) of an f32 row from column e, in every lane.
+// Element `lane` (0..2) of an f32 row from column e, in every lane, via load-slot LD_G broadcast (0 VPU ops).
 static inline float64 f32_at(tensor t, int e, int w, int b, int lane)
 {
-    const int5 c = {e, w, b, 0, 0};
-    return BROADCAST(v_f32_ld_tnsr_b(c, t), (uchar256)(unsigned char)(0x80 | lane), 0);
+    const int5 c = {e + lane, w, b, 0, 0};
+    return v_f32_ld_g(gen_addr(c, t));
 }
 
 // Column i = 2 D + p of an iteration: k = 32 D + 2 l + p, element p of the key's pair 16 D + l.
@@ -75,31 +59,30 @@ static inline float64 f32_at(tensor t, int e, int w, int b, int lane)
 #define LOAD(i)                                                                                                        \
     float64 c##i = cols[COL(i)];                                                                                       \
     const float64 k##i = keys[COL(i)];
-// MADD.X2 computes two adjacent columns with separate multipliers and FP32 addends.
-#define UPDATE_PAIR(i, j, D) \
-    const float64 d##i = v_f32_mov_dual_group_all_b(e0, 0xffffffff, D, D, D, D, MkWrA(3, 3, 3, 3), 0); \
-    const float64 d##j = v_f32_mov_dual_group_all_b(e1, 0xffffffff, D, D, D, D, MkWrA(3, 3, 3, 3), 0); \
-    { \
-        float128 pair; \
-        pair.v1 = c##i * scale; \
-        pair.v2 = c##j * scale; \
-        pair = v_f32_madd_x2_b(update, k##i, pair, k##j); \
-        c##i = pair.v1; \
-        c##j = pair.v2; \
-        float128 sums; \
-        sums.v1 = a##i; \
-        sums.v2 = a##j; \
-        sums = v_f32_madd_x2_b(pair, d##i, sums, d##j); \
-        a##i = sums.v1; \
-        a##j = sums.v2; \
+// Split state update and dot across all 4 pairs so the 6-cycle MADD.X2 latency is fully hidden.
+#define STATE_PAIR(i, j)                                                                                               \
+    float128 p##i;                                                                                                     \
+    p##i.v1 = c##i * scale;                                                                                            \
+    p##i.v2 = c##j * scale;                                                                                            \
+    p##i = v_f32_madd_x2_b(update, k##i, p##i, k##j);                                                                  \
+    c##i = p##i.v1;                                                                                                    \
+    c##j = p##i.v2;
+#define DOT_PAIR(i, j, D)                                                                                              \
+    const float64 d##i = v_f32_mov_dual_group_all_b(e0, 0xffffffff, D, D, D, D, MkWrA(3, 3, 3, 3), yage_undef_f32());  \
+    const float64 d##j = v_f32_mov_dual_group_all_b(e1, 0xffffffff, D, D, D, D, MkWrA(3, 3, 3, 3), yage_undef_f32());  \
+    {                                                                                                                  \
+        float128 sums;                                                                                                 \
+        sums.v1 = a##i;                                                                                                \
+        sums.v2 = a##j;                                                                                                \
+        sums = v_f32_madd_x2_b(p##i, d##i, sums, d##j);                                                                \
+        a##i = sums.v1;                                                                                                \
+        a##j = sums.v2;                                                                                                \
     }
-#define STORE(i)                                                                                                       \
-    cols[COL(i)] = c##i;                                                                                               \
-    keys[COL(i)] = d##i;
+#define STORE_COLS(i) cols[COL(i)] = c##i;
+#define STORE_KEYS(i) keys[COL(i)] = d##i;
 
 // One pass over the columns: s = s * scale + u * key[k] with the last pass's key (scale 1, or u = 0 for the decay),
-// returns sum_k s * dot_key[k] and keeps dot_key's broadcasts for the next pass. An iteration takes eight columns,
-// one accumulator each; all loads come first and all stores last, so the columns overlap.
+// returns sum_k s * dot_key[k] and keeps dot_key's broadcasts for the next pass.
 static inline float64 pass(float128 dot_key, float64 scale, float64 u)
 {
     float128 update;
@@ -109,13 +92,18 @@ static inline float64 pass(float128 dot_key, float64 scale, float64 u)
     for (int l = 0; l < 16; ++l) {
         const uchar256 mask = (uchar256)(unsigned char)(0x80 | ((l & 8) << 2) | (l & 7));
         LOAD(0) LOAD(1) LOAD(2) LOAD(3) LOAD(4) LOAD(5) LOAD(6) LOAD(7)
-        const float64 e0 = v_f32_shuffle_b(dot_key.v1, mask, 0, undefined());
-        const float64 e1 = v_f32_shuffle_b(dot_key.v2, mask, 0, undefined());
-        UPDATE_PAIR(0, 1, 0)
-        UPDATE_PAIR(2, 3, 1)
-        UPDATE_PAIR(4, 5, 2)
-        UPDATE_PAIR(6, 7, 3)
-        STORE(0) STORE(1) STORE(2) STORE(3) STORE(4) STORE(5) STORE(6) STORE(7)
+        const float64 e0 = v_f32_shuffle_b(dot_key.v1, mask, 0, yage_undef_f32());
+        const float64 e1 = v_f32_shuffle_b(dot_key.v2, mask, 0, yage_undef_f32());
+        STATE_PAIR(0, 1)
+        STATE_PAIR(2, 3)
+        STATE_PAIR(4, 5)
+        STATE_PAIR(6, 7)
+        DOT_PAIR(0, 1, 0)
+        DOT_PAIR(2, 3, 1)
+        DOT_PAIR(4, 5, 2)
+        DOT_PAIR(6, 7, 3)
+        STORE_COLS(0) STORE_COLS(1) STORE_COLS(2) STORE_COLS(3) STORE_COLS(4) STORE_COLS(5) STORE_COLS(6) STORE_COLS(7)
+        STORE_KEYS(0) STORE_KEYS(1) STORE_KEYS(2) STORE_KEYS(3) STORE_KEYS(4) STORE_KEYS(5) STORE_KEYS(6) STORE_KEYS(7)
     }
     return ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
 }
@@ -144,7 +132,7 @@ void main(tensor qkv, tensor proj, tensor gates, tensor norm, tensor slots, tens
             int5 sc = {0, 0, h, slot, 0};
             for (int k = 0; k < DK; ++k) {
                 sc[1] = k;
-                cols[k] = v_f32_ld_tnsr_b(sc, state);
+                cols[k] = v_f32_ld_tnsr_b(sc, state, SW_L0CS);
                 keys[k] = 0.0f;
             }
             const int5 nc = {h * DV, 0, 0, 0, 0};

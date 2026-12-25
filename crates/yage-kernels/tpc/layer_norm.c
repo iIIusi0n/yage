@@ -6,11 +6,11 @@
 
 #define MAX_TILES 32
 
-void main(tensor x, tensor w, tensor b, tensor out, float eps)
+void main(tensor x, tensor w, tensor b, tensor out, float eps, int col_offset)
 {
     const int5 start = get_index_space_offset();
     const int5 end = start + get_index_space_size();
-    const int hidden = get_dim_size(x, 0);
+    const int hidden = get_dim_size(out, 0);
     const int tiles = hidden >> 7;
     const float inv_hidden = 1.0f / (float)hidden;
     float128 rows[MAX_TILES];
@@ -18,7 +18,7 @@ void main(tensor x, tensor w, tensor b, tensor out, float eps)
     for (int t = start[0]; t < end[0]; ++t) {
         float64 sum = 0.0f;
         for (int v = 0; v < tiles; ++v) {
-            const int5 c = {v << 7, t, 0, 0, 0};
+            const int5 c = {col_offset + (v << 7), t, 0, 0, 0};
             const float128 r = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x));
             rows[v] = r;
             sum = sum + (r.v1 + r.v2);

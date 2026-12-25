@@ -53,6 +53,46 @@ impl Staging {
         }
     }
 
+    /// Queues all `parts` into the staging buffer on `stream` without waiting, when their aligned total fits in one
+    /// staging buffer. Returns the `(staging_offset, bytes)` slices to pass to [`Staging::copy_out`] after the stream
+    /// (or an event recorded on it) completes, or `None` if `parts` do not fit at once.
+    pub fn queue_download(
+        &mut self,
+        stream: &Stream,
+        parts: &[(&DeviceBuffer, u64, u64)],
+    ) -> hpu::Result<Option<Vec<(usize, usize)>>> {
+        let room = self.buffer.size();
+        let mut used = 0u64;
+        for &(_, _, bytes) in parts {
+            used = used.next_multiple_of(ALIGN as u64) + bytes;
+            if used > room {
+                return Ok(None);
+            }
+        }
+        let mut queued = Vec::with_capacity(parts.len());
+        used = 0;
+        for &(src, offset, bytes) in parts {
+            let start = used.next_multiple_of(ALIGN as u64);
+            if let Err(e) = stream.download(src, offset, &self.buffer, start, bytes) {
+                stream.synchronize()?;
+                return Err(e);
+            }
+            queued.push((start as usize, bytes as usize));
+            used = start + bytes;
+        }
+        Ok(Some(queued))
+    }
+
+    /// Copies previously queued slices out of the staging buffer once the transfer has finished.
+    pub fn copy_out(&self, queued: &[(usize, usize)], out: &mut [u8]) {
+        let src = self.buffer.as_bytes();
+        let mut done = 0;
+        for &(at, n) in queued {
+            out[done..done + n].copy_from_slice(&src[at..at + n]);
+            done += n;
+        }
+    }
+
     /// Copies each of `parts` (host bytes, buffer, offset) to the device, waiting as [`Staging::download`] does.
     pub fn upload(&mut self, stream: &Stream, parts: &[(&[u8], &DeviceBuffer, u64)]) -> hpu::Result<()> {
         let room = self.buffer.size() as usize;

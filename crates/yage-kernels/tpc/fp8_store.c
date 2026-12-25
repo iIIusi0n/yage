@@ -10,12 +10,13 @@ void main(tensor x, tensor seqs, tensor values_in, tensor scales_in, tensor valu
 {
     int5 start = get_index_space_offset();
     int5 end = start + get_index_space_size();
-    const int narrow = get_dim_size(x, 0) < 256;
+    const int out_width = get_dim_size(values, 0);
+    const int narrow = out_width < 256;
     if (members > 0) {
         const int m = start[0];
         const int tokens = get_dim_size(x, 1);
         start[0] = 0;
-        end[0] = (get_dim_size(x, 0) + 255) >> 8;
+        end[0] = (out_width + 255) >> 8;
         start[1] = m * tokens / members;
         end[1] = (m + 1) * tokens / members;
     }

@@ -33,12 +33,18 @@ void main(tensor partial, tensor out)
                 e_sum = v_f32_mac_b(e_sum, old, w);
                 e_max = n_max;
             }
+            const float64 safe_sum = v_f32_sel_grt_f32_b(e_sum, 0.0f, e_sum, 1.0f);
+            const float64 inv = v_f32_sel_grt_f32_b(e_sum, 0.0f, v_div_f32((float64)1.0f, safe_sum), 0.0f);
+            const float64 q0 = acc[0] * inv;
+            const float64 q1 = acc[1] * inv;
+            const float64 q2 = acc[2] * inv;
+            const float64 q3 = acc[3] * inv;
             float128 lo;
             float128 hi;
-            lo.v1 = v_f32_sel_grt_f32_b(e_sum, 0.0f, v_div_f32(acc[0], e_sum), 0.0f);
-            lo.v2 = v_f32_sel_grt_f32_b(e_sum, 0.0f, v_div_f32(acc[1], e_sum), 0.0f);
-            hi.v1 = v_f32_sel_grt_f32_b(e_sum, 0.0f, v_div_f32(acc[2], e_sum), 0.0f);
-            hi.v2 = v_f32_sel_grt_f32_b(e_sum, 0.0f, v_div_f32(acc[3], e_sum), 0.0f);
+            lo.v1 = v_f32_mac_b(v_f32_mac_b(-q0, safe_sum, acc[0]), inv, q0);
+            lo.v2 = v_f32_mac_b(v_f32_mac_b(-q1, safe_sum, acc[1]), inv, q1);
+            hi.v1 = v_f32_mac_b(v_f32_mac_b(-q2, safe_sum, acc[2]), inv, q2);
+            hi.v2 = v_f32_mac_b(v_f32_mac_b(-q3, safe_sum, acc[3]), inv, q3);
             const int5 oc = {h * DIM, t, 0, 0, 0};
             v_bf16_st_tnsr(oc, out, v_convert_f32_to_bf16_all_b(lo));
             const int5 oc_hi = {h * DIM + 128, t, 0, 0, 0};

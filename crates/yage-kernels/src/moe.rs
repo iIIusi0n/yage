@@ -14,6 +14,7 @@ pub const ROUTE_MANY: &str = "yage_moe_route_many";
 pub const UP: &str = "yage_moe_up";
 pub const DOWN: &str = "yage_moe_down";
 pub const COMBINE: &str = "yage_moe_combine";
+pub const COMBINE_NORM: &str = "yage_moe_combine_norm";
 pub const COUNT: &str = "yage_moe_count";
 pub const PLAN: &str = "yage_moe_plan";
 pub const GATHER: &str = "yage_moe_gather";
@@ -36,12 +37,13 @@ pub const MME_THRESHOLD: u64 = 128;
 /// SRAM-slicing limit (preventing weight spills to HBM).
 const MAX_TILE_CHUNK: u64 = 512;
 
-pub(crate) const KERNELS: [Kernel; 11] = [
+pub(crate) const KERNELS: [Kernel; 12] = [
     Kernel { guid: ROUTE, elf: elfs::MOE_ROUTE, instantiate: instantiate_route, in_place: &[] },
     Kernel { guid: ROUTE_MANY, elf: elfs::MOE_ROUTE_MANY, instantiate: instantiate_route, in_place: &[] },
     Kernel { guid: UP, elf: elfs::MOE_UP, instantiate: instantiate_up, in_place: &[] },
     Kernel { guid: DOWN, elf: elfs::MOE_DOWN, instantiate: instantiate_down, in_place: &[] },
     Kernel { guid: COMBINE, elf: elfs::MOE_COMBINE, instantiate: instantiate_combine, in_place: &[] },
+    Kernel { guid: COMBINE_NORM, elf: elfs::MOE_COMBINE_NORM, instantiate: instantiate_combine_norm, in_place: &[] },
     Kernel { guid: COUNT, elf: elfs::MOE_COUNT, instantiate: instantiate_count, in_place: &[] },
     Kernel { guid: PLAN, elf: elfs::MOE_PLAN, instantiate: instantiate_plan, in_place: &[] },
     Kernel { guid: GATHER, elf: elfs::MOE_GATHER, instantiate: instantiate_gather, in_place: &[] },
@@ -57,7 +59,7 @@ pub(crate) const KERNELS: [Kernel; 11] = [
 
 /// Input chunks [`down`] splits each expert GEMV into (enough members for every TPC at decode). Fixed, not chosen by
 /// token count: the chunks set the FP32 summation order, and a token's result must not depend on its step's size.
-fn down_chunks(inputs: u64) -> u64 {
+pub fn down_chunks(inputs: u64) -> u64 {
     const CHUNKS: u64 = 4;
     if inputs.is_multiple_of(CHUNKS * INPUT_STEP as u64) { CHUNKS } else { 1 }
 }
@@ -143,12 +145,33 @@ pub fn down_partial(
     scales: TensorId,
     out: TensorId,
 ) -> hpu::Result<TensorId> {
-    let (&[tokens, slots, inputs], &[_, width]) = (&graph.spec(a).shape[..], &graph.spec(out).shape[..]) else {
+    let inputs = graph.spec(a).shape.get(2).copied().unwrap_or(0);
+    let total = down_chunks(inputs);
+    down_partial_slice(graph, a, ids, w, scales, out, 0, total, total, "")
+}
+
+/// Computes input chunks `s0 .. s0 + count` out of `total` chunks of [`down_partial`] into `<out>.partial<tag>`.
+/// Splitting chunks across MME GEMMs preserves the exact FP32 summation order when combined via [`combine_norm_parts`].
+#[expect(clippy::too_many_arguments, reason = "matches down_partial plus chunk slice")]
+pub fn down_partial_slice(
+    graph: &mut Graph,
+    a: TensorId,
+    ids: TensorId,
+    w: TensorId,
+    scales: TensorId,
+    out: TensorId,
+    s0: u64,
+    count: u64,
+    total: u64,
+    tag: &str,
+) -> hpu::Result<TensorId> {
+    let (&[tokens, slots, _], &[_, width]) = (&graph.spec(a).shape[..], &graph.spec(out).shape[..]) else {
         return Err(hpu::Error::Invalid("moe::down: a must be [T, J, F] and out [T, L]".into()));
     };
-    let name = format!("{}.partial", graph.spec(out).name);
-    let partial = graph.internal(&name, DType::F32, &[tokens, slots, down_chunks(inputs), width])?;
-    graph.node(DOWN, &[a, ids, w, scales], &[partial], &[])?;
+    let name = format!("{}.partial{tag}", graph.spec(out).name);
+    let partial = graph.internal(&name, DType::F32, &[tokens, slots, count, width])?;
+    let params = [s0 as u32, total as u32];
+    graph.node(DOWN, &[a, ids, w, scales], &[partial], bytemuck::cast_slice(&params))?;
     Ok(partial)
 }
 
@@ -161,6 +184,40 @@ pub fn combine(
     out: TensorId,
 ) -> hpu::Result<()> {
     graph.node(COMBINE, &[partial, ids, weights], &[out], &[])
+}
+
+/// Fused [`combine`] + RMSNorm with weight `norm` bf16 `[L]` and `eps`: skips materializing the unnormalized latent
+/// sum in HBM and removes a kernel launch + barrier per MoE layer.
+pub fn combine_norm(
+    graph: &mut Graph,
+    partial: TensorId,
+    ids: TensorId,
+    weights: TensorId,
+    norm: TensorId,
+    out: TensorId,
+    eps: f32,
+) -> hpu::Result<()> {
+    combine_norm_parts(graph, &[partial], ids, weights, norm, out, eps)
+}
+
+/// As [`combine_norm`] over `1..=3` split partial tensors from [`down_partial_slice`], summed in exact order.
+pub fn combine_norm_parts(
+    graph: &mut Graph,
+    partials: &[TensorId],
+    ids: TensorId,
+    weights: TensorId,
+    norm: TensorId,
+    out: TensorId,
+    eps: f32,
+) -> hpu::Result<()> {
+    let (p0, p1, p2) = match *partials {
+        [p0] => (p0, p0, p0),
+        [p0, p1] => (p0, p1, p0),
+        [p0, p1, p2] => (p0, p1, p2),
+        _ => return Err(hpu::Error::Invalid(format!("moe::combine_norm_parts: {} parts (expected 1..=3)", partials.len()))),
+    };
+    let params = [eps.to_bits(), partials.len() as u32];
+    graph.node(COMBINE_NORM, &[p0, p1, p2, ids, weights, norm], &[out], bytemuck::cast_slice(&params))
 }
 
 /// Default MME tile height `R` for `tokens` tokens and `experts` experts (always `>= 64` so Synapse SRAM-pipelines
@@ -420,6 +477,7 @@ fn instantiate_up(node: &Node<'_>) -> Result<Instance, Refusal> {
 fn instantiate_down(node: &Node<'_>) -> Result<Instance, Refusal> {
     use api::TensorDataType as T;
     node.expect(&[T::DATA_BF16, T::DATA_I32, T::DATA_U8, T::DATA_U8], &[T::DATA_F32])?;
+    let [s0, total]: [u32; 2] = node.params().ok_or_else(|| Refusal::params("expected [s0, total_chunks]"))?;
     let (l, f, _) = expert_weights(node, 2)?;
     let &[_, slots, tokens] = node.inputs[0].sizes() else { return Err(Refusal::shape("a must be [T, J, F]")) };
     expect("a", node.inputs[0].sizes(), &[f, slots, tokens])?;
@@ -428,14 +486,21 @@ fn instantiate_down(node: &Node<'_>) -> Result<Instance, Refusal> {
         return Err(Refusal::shape("partial must be [T, J, S, L]"));
     };
     expect("partial", node.outputs[0].sizes(), &[l, chunks, slots, tokens])?;
-    if chunks == 0 || f % (chunks * INPUT_STEP as u64) != 0 {
-        return Err(Refusal::shape(format!("{f} inputs do not split into {chunks} chunks of 128s")));
+    let total64 = u64::from(total);
+    if chunks == 0
+        || total64 == 0
+        || u64::from(s0) + chunks > total64
+        || f % (total64 * INPUT_STEP as u64) != 0
+    {
+        return Err(Refusal::shape(format!(
+            "{f} inputs do not split into {s0}..+{chunks} of {total} chunks of 128s"
+        )));
     }
     Ok(Instance {
         index_space: vec![TPCS],
         inputs: vec![Access::Whole; 4],
         outputs: vec![Access::Whole],
-        scalars: vec![TPCS as u32],
+        scalars: vec![TPCS as u32, s0, total],
     })
 }
 
@@ -466,6 +531,44 @@ fn instantiate_combine(node: &Node<'_>) -> Result<Instance, Refusal> {
         ],
         outputs: vec![Access::Tiled(vec![DimMap::tile(0, COLUMNS as u64), DimMap::tile(1, 1)])],
         scalars: Vec::new(),
+    })
+}
+
+fn instantiate_combine_norm(node: &Node<'_>) -> Result<Instance, Refusal> {
+    use api::TensorDataType as T;
+    node.expect(&[T::DATA_F32, T::DATA_F32, T::DATA_F32, T::DATA_I32, T::DATA_F32, T::DATA_BF16], &[T::DATA_BF16])?;
+    let [eps_bits, n_parts]: [u32; 2] = node.params().ok_or_else(|| Refusal::params("expected [eps, n_parts]"))?;
+    if !(1..=3).contains(&n_parts) {
+        return Err(Refusal::params(format!("n_parts {n_parts} not in 1..=3")));
+    }
+    let &[l, chunks0, slots, tokens] = node.inputs[0].sizes() else {
+        return Err(Refusal::shape("p0 must be [T, J, S0, L]"));
+    };
+    if l % COLUMNS as u64 != 0 || l > 2048 || slots > MAX_SLOTS as u64 {
+        return Err(Refusal::shape(format!("{l} outputs (<= 2048), {slots} slots (<= {MAX_SLOTS})")));
+    }
+    let &[_, chunks1, _, _] = node.inputs[1].sizes() else { return Err(Refusal::shape("p1 must be [T, J, S1, L]")) };
+    let &[_, chunks2, _, _] = node.inputs[2].sizes() else { return Err(Refusal::shape("p2 must be [T, J, S2, L]")) };
+    expect("p1", node.inputs[1].sizes(), &[l, chunks1, slots, tokens])?;
+    expect("p2", node.inputs[2].sizes(), &[l, chunks2, slots, tokens])?;
+    expect("ids", node.inputs[3].sizes(), &[slots, tokens])?;
+    expect("weights", node.inputs[4].sizes(), &[slots, tokens])?;
+    expect("norm", node.inputs[5].sizes(), &[l])?;
+    expect("out", node.outputs[0].sizes(), &[l, tokens])?;
+    let per_token = |n| Access::Tiled(vec![DimMap::all(n), DimMap::tile(0, 1)]);
+    let part = |ch| Access::Tiled(vec![DimMap::all(l), DimMap::all(ch), DimMap::all(slots), DimMap::tile(0, 1)]);
+    Ok(Instance {
+        index_space: vec![tokens],
+        inputs: vec![
+            part(chunks0),
+            part(chunks1),
+            part(chunks2),
+            per_token(slots),
+            per_token(slots),
+            Access::Tiled(vec![DimMap::all(l)]),
+        ],
+        outputs: vec![per_token(l)],
+        scalars: vec![eps_bits, n_parts],
     })
 }
 
@@ -520,6 +623,7 @@ fn instantiate_gather(node: &Node<'_>) -> Result<Instance, Refusal> {
     let &[rows, n_por] = node.inputs[2].sizes() else { return Err(Refusal::shape("pair_of_row must be [N_total, R]")) };
     let &[lx, rx, count] = node.outputs[0].sizes() else { return Err(Refusal::shape("x must be [N_chunk, R, L]")) };
     if l % INPUT_STEP as u64 != 0
+        || rows % 4 != 0
         || n_por != total_tiles
         || lx != l
         || rx != rows
@@ -530,13 +634,13 @@ fn instantiate_gather(node: &Node<'_>) -> Result<Instance, Refusal> {
         )));
     }
     Ok(Instance {
-        index_space: vec![count],
+        index_space: vec![rows / 4, count],
         inputs: vec![
             Access::Whole,
             Access::Tiled(vec![DimMap::all(total_tiles)]),
             Access::Tiled(vec![DimMap::all(rows), DimMap::all(total_tiles)]),
         ],
-        outputs: vec![Access::Tiled(vec![DimMap::all(l), DimMap::all(rows), DimMap::tile(0, 1)])],
+        outputs: vec![Access::Tiled(vec![DimMap::all(l), DimMap::tile(0, 4), DimMap::tile(1, 1)])],
         scalars: vec![tile0],
     })
 }
@@ -586,7 +690,7 @@ fn instantiate_act(node: &Node<'_>) -> Result<Instance, Refusal> {
         return Err(Refusal::shape(format!("moe_act: f {f} (% 512), tile0 {tile0}+{count} > {total_tiles}")));
     }
     expect("out", node.outputs[0].sizes(), &[f, rows, count])?;
-    let r_step = rows.min(32);
+    let r_step = rows.min(8);
     if rows % r_step != 0 {
         return Err(Refusal::shape(format!("moe_act: rows {rows} not divisible by {r_step}")));
     }

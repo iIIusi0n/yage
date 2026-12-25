@@ -71,7 +71,21 @@ pub fn layer_norm(
     out: TensorId,
     eps: f32,
 ) -> hpu::Result<()> {
-    graph.node(LAYER_NORM, &[x, w, b], &[out], bytemuck::bytes_of(&eps))
+    layer_norm_slice(graph, x, 0, w, b, out, eps)
+}
+
+/// As [`layer_norm`], reading `H` columns starting at `col_offset` of a wider `x` bf16 `[T, W]`.
+pub fn layer_norm_slice(
+    graph: &mut Graph,
+    x: TensorId,
+    col_offset: usize,
+    w: TensorId,
+    b: TensorId,
+    out: TensorId,
+    eps: f32,
+) -> hpu::Result<()> {
+    let col = u32::try_from(col_offset).map_err(|_| hpu::Error::Invalid("layer_norm: col_offset".into()))?;
+    graph.node(LAYER_NORM, &[x, w, b], &[out], bytemuck::cast_slice(&[eps.to_bits(), col]))
 }
 
 /// CPU reference of [`layer_norm`]: sums in f64, the normalisation in f32 as on the device.
@@ -106,24 +120,29 @@ pub fn reference(x: &[bf16], w: &[bf16], eps: f32) -> Vec<bf16> {
 fn instantiate_layer_norm(node: &Node<'_>) -> Result<Instance, Refusal> {
     use api::TensorDataType as T;
     node.expect(&[T::DATA_BF16, T::DATA_BF16, T::DATA_BF16], &[T::DATA_BF16])?;
-    let eps: f32 = node.params().ok_or_else(|| Refusal::params("expected eps"))?;
+    let [eps, col_offset]: [u32; 2] =
+        node.params().ok_or_else(|| Refusal::params("expected eps and col_offset"))?;
     let x = node.inputs[0].sizes();
-    let &[width, tokens] = x else { return Err(Refusal::shape("x must be [T, H]")) };
-    let ok = width % 128 == 0
+    let &[in_width, tokens] = x else { return Err(Refusal::shape("x must be [T, W]")) };
+    let out = node.outputs[0].sizes();
+    let &[width, out_tokens] = out else { return Err(Refusal::shape("out must be [T, H]")) };
+    let ok = out_tokens == tokens
+        && width % 128 == 0
         && width <= MAX_WIDTH as u64
+        && u64::from(col_offset) + width <= in_width
         && node.inputs[1].sizes() == [width]
-        && node.inputs[2].sizes() == [width]
-        && node.outputs[0].sizes() == x;
+        && node.inputs[2].sizes() == [width];
     if !ok {
-        return Err(Refusal::shape(format!("x {x:?} with w, b [H]: H % 128 == 0, H <= 4096")));
+        return Err(Refusal::shape(format!("x {x:?}, col {col_offset}, out {out:?} with w, b [H]")));
     }
-    let rows = || Access::Tiled(vec![DimMap::all(width), DimMap::tile(0, 1)]);
+    let in_rows = Access::Tiled(vec![DimMap::all(in_width), DimMap::tile(0, 1)]);
+    let out_rows = Access::Tiled(vec![DimMap::all(width), DimMap::tile(0, 1)]);
     let vector = || Access::Tiled(vec![DimMap::all(width)]);
     Ok(Instance {
         index_space: vec![tokens],
-        inputs: vec![rows(), vector(), vector()],
-        outputs: vec![rows()],
-        scalars: vec![eps.to_bits()],
+        inputs: vec![in_rows, vector(), vector()],
+        outputs: vec![out_rows],
+        scalars: vec![eps, col_offset],
     })
 }
 

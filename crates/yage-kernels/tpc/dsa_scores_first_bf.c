@@ -49,13 +49,13 @@ void main(tensor scores_ok, tensor seqs, tensor run_keys, tensor run_rows, tenso
             #pragma unroll 4
             for (int p = 0; p < 128; ++p) {
                 const bfloat128 raw = v_bf16_ld_tnsr_b((int5){p << 7, t, 0, 0, 0}, scores_ok, SW_L0CS);
-                k_vlm[p] = *((ushort128*)&raw);
+                k_vlm[p] = yage_order_key_bf16(raw);
             }
         } else {
             for (int p = 0; p < pairs; ++p) {
                 const int off = p << 7;
                 const bfloat128 raw_b = v_bf16_ld_tnsr_b((int5){off, t, 0, 0, 0}, scores_ok, SW_L0CS);
-                const ushort128 raw = *((ushort128*)&raw_b);
+                const ushort128 raw = yage_order_key_bf16(raw_b);
                 k_vlm[p] = v_u16_sel_less_u16_b(lane_2b + (unsigned short)off, (unsigned short)len_in_page, raw,
                                                 (unsigned short)0u);
             }

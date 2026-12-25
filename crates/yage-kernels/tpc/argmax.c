@@ -1,24 +1,18 @@
 // Merge contiguous vocabulary partitions in order, then take the lowest winning index.
 #include "common.h"
 
-static inline int64 min_i32(int64 a, int64 b)
-{
-    return v_i32_min_b(a, b);
-}
-
-#define EACH_LANE_OF_GROUP_I32(OP, x)                                                                                  \
-    OP(OP(OP(v_i32_shuffle_b(x, (uchar256)0x80, 0, x), v_i32_shuffle_b(x, (uchar256)0x81, 0, x)),                      \
-          OP(v_i32_shuffle_b(x, (uchar256)0x82, 0, x), v_i32_shuffle_b(x, (uchar256)0x83, 0, x))),                     \
-       OP(OP(v_i32_shuffle_b(x, (uchar256)0x84, 0, x), v_i32_shuffle_b(x, (uchar256)0x85, 0, x)),                      \
-          OP(v_i32_shuffle_b(x, (uchar256)0x86, 0, x), v_i32_shuffle_b(x, (uchar256)0x87, 0, x))))
-
 // The smallest lane, in every lane.
 static inline int64 lane_min(int64 x)
 {
-    x = v_i32_min_b(x, v_i32_mov_dual_group_all_b(x, 0xffffffff, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), 0));
-    x = v_i32_min_b(x, v_i32_mov_dual_group_all_b(x, 0xffffffff, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), 0));
-    x = v_i32_min_b(x, v_i32_mov_group_b(x, 0xffffffff, 63, 0));
-    return EACH_LANE_OF_GROUP_I32(min_i32, x);
+    const uchar256 lane_b = read_lane_id_1b_b() >> 2;
+    const uchar256 own = (unsigned char)0x80 | ((lane_b & (unsigned char)8) << 2) | (lane_b & (unsigned char)7);
+    x = v_i32_min_b(x, v_i32_mov_dual_group_all_b(x, 0xffffffff, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), yage_undef_i32()));
+    x = v_i32_min_b(x, v_i32_mov_dual_group_all_b(x, 0xffffffff, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), yage_undef_i32()));
+    x = v_i32_min_b(x, v_i32_mov_group_b(x, 0xffffffff, 63, yage_undef_i32()));
+    x = v_i32_min_b(x, v_i32_shuffle_b(x, own ^ (unsigned char)1, 0, yage_undef_i32()));
+    x = v_i32_min_b(x, v_i32_shuffle_b(x, own ^ (unsigned char)2, 0, yage_undef_i32()));
+    x = v_i32_min_b(x, v_i32_shuffle_b(x, own ^ (unsigned char)4, 0, yage_undef_i32()));
+    return x;
 }
 
 void main(tensor values, tensor indices, tensor ids)

@@ -84,7 +84,21 @@ pub fn index_q_quant(
     w_eff: TensorId,
     weight_scale: f32,
 ) -> hpu::Result<()> {
-    graph.node(INDEX_Q_QUANT, &[qi, weights], &[iq_f8, w_eff], bytemuck::bytes_of(&weight_scale))
+    index_q_quant_slice(graph, qi, weights, 0, iq_f8, w_eff, weight_scale)
+}
+
+/// As [`index_q_quant`], reading the 4 head weights from columns `w_col..w_col + 4` of a wider `weights` `[T, W]`.
+pub fn index_q_quant_slice(
+    graph: &mut Graph,
+    qi: TensorId,
+    weights: TensorId,
+    w_col: usize,
+    iq_f8: TensorId,
+    w_eff: TensorId,
+    weight_scale: f32,
+) -> hpu::Result<()> {
+    let col = u32::try_from(w_col).map_err(|_| hpu::Error::Invalid("index_q_quant: w_col".into()))?;
+    graph.node(INDEX_Q_QUANT, &[qi, weights], &[iq_f8, w_eff], bytemuck::cast_slice(&[weight_scale.to_bits(), col]))
 }
 
 #[repr(C)]
@@ -449,10 +463,12 @@ fn instantiate_index_store(node: &Node<'_>) -> Result<Instance, Refusal> {
 fn instantiate_index_q_quant(node: &Node<'_>) -> Result<Instance, Refusal> {
     use api::TensorDataType as T;
     node.expect(&[T::DATA_BF16, T::DATA_BF16], &[T::DATA_F8_143, T::DATA_F32])?;
-    let weight_scale: f32 = node.params().ok_or_else(|| Refusal::params("expected weight_scale"))?;
-    let &[heads, tokens] = node.inputs[1].sizes() else { return Err(Refusal::shape("w must be [T, H]")) };
-    if heads != INDEX_HEADS as u64 {
-        return Err(Refusal::shape(format!("index_q_quant heads {heads}, expected {INDEX_HEADS}")));
+    let [weight_scale, w_col]: [u32; 2] =
+        node.params().ok_or_else(|| Refusal::params("expected weight_scale and w_col"))?;
+    let &[w_width, tokens] = node.inputs[1].sizes() else { return Err(Refusal::shape("w must be [T, W]")) };
+    let heads = INDEX_HEADS as u64;
+    if u64::from(w_col) + heads > w_width {
+        return Err(Refusal::shape(format!("index_q_quant w_col {w_col} + {heads} > {w_width}")));
     }
     expect("qi", node.inputs[0].sizes(), &[heads * GROUP as u64, tokens])?;
     expect("iq_f8", node.outputs[0].sizes(), &[GROUP as u64, tokens * heads])?;
@@ -461,13 +477,13 @@ fn instantiate_index_q_quant(node: &Node<'_>) -> Result<Instance, Refusal> {
         index_space: vec![tokens],
         inputs: vec![
             Access::Tiled(vec![DimMap::all(heads * GROUP as u64), DimMap::tile(0, 1)]),
-            Access::Tiled(vec![DimMap::all(heads), DimMap::tile(0, 1)]),
+            Access::Tiled(vec![DimMap::all(w_width), DimMap::tile(0, 1)]),
         ],
         outputs: vec![
             Access::Tiled(vec![DimMap::all(GROUP as u64), DimMap::tile(0, heads)]),
             Access::Tiled(vec![DimMap::all(heads), DimMap::tile(0, 1)]),
         ],
-        scalars: vec![weight_scale.to_bits()],
+        scalars: vec![weight_scale, w_col],
     })
 }
 

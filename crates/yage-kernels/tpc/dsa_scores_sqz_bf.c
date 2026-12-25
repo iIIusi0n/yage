@@ -59,12 +59,33 @@ void main(tensor scores_ok, tensor seqs, tensor in_thr, tensor cand_k, tensor ca
         int64 cnt0 = 0;
         int64 cnt1 = 0;
 
-        if (len_in_page == l_page) {
+        if (len_in_page == l_page && thr_u >= 0x8000u) {
+            // Fast path: raw BF16 bits compared as signed i16 against (thr_u & 0x7fff). Every passing lane has sign
+            // bit 0, so its bit-exact 16-bit order key is (raw_u | 0x8000); non-passing lanes mask to sentinel 0u.
+            const short128 thr_pos = (short128)(short)(thr_u & 0x7fffu);
             #pragma unroll 4
             for (int c = 0; c < total_chunks; ++c) {
                 const int off = c << 7;
                 const bfloat128 raw = v_bf16_ld_tnsr_b((int5){off, t, 0, 0, 0}, scores_ok, SW_L0CS);
-                const ushort128 key = *((ushort128*)&raw);
+                const short128 keep = v_i16_sel_grt_i16_b(*((short128*)&raw), thr_pos, (short)-1, (short)0);
+                const ushort128 key_m = (*((ushort128*)&raw) | (unsigned short)0x8000u) & *((ushort128*)&keep);
+                const int64 kp32 = v_i32_sel_neq_u32_b(*((uint64*)&keep), 0u, -1, 0);
+                if (c & 1) {
+                    cnt1 -= kp32;
+                } else {
+                    cnt0 -= kp32;
+                }
+                const bool256 bp = v_u8_cmp_neq_b(*((uchar256*)&kp32), (unsigned char)0, 0, (bool256){0});
+                const ushort128 pos = lane_2b + (unsigned short)off;
+                v_i32_st_tnsr_sqz(first_out, cand_k, 0, *((int64*)&key_m), 0, bp);
+                v_i32_st_tnsr_sqz(first_out, cand_p, 1, *((int64*)&pos), 0, bp);
+            }
+        } else if (len_in_page == l_page) {
+            #pragma unroll 4
+            for (int c = 0; c < total_chunks; ++c) {
+                const int off = c << 7;
+                const bfloat128 raw = v_bf16_ld_tnsr_b((int5){off, t, 0, 0, 0}, scores_ok, SW_L0CS);
+                const ushort128 key = yage_order_key_bf16(raw);
                 const short128 keep = v_i16_sel_grt_u16_b(key, thr_v, (short)-1, (short)0);
                 const ushort128 key_m = key & *((ushort128*)&keep);
                 const int64 kp32 = v_i32_sel_neq_u32_b(*((uint64*)&keep), 0u, -1, 0);
@@ -84,7 +105,7 @@ void main(tensor scores_ok, tensor seqs, tensor in_thr, tensor cand_k, tensor ca
                 const int off = c << 7;
                 const bfloat128 raw_b = v_bf16_ld_tnsr_b((int5){off, t, 0, 0, 0}, scores_ok, SW_L0CS);
                 const ushort128 key = v_u16_sel_less_u16_b(lane_2b + (unsigned short)off, (unsigned short)len_in_page,
-                                                           *((ushort128*)&raw_b), (unsigned short)0u);
+                                                           yage_order_key_bf16(raw_b), (unsigned short)0u);
                 const short128 keep = v_i16_sel_grt_u16_b(key, thr_v, (short)-1, (short)0);
                 const ushort128 key_m = key & *((ushort128*)&keep);
                 const int64 kp32 = v_i32_sel_neq_u32_b(*((uint64*)&keep), 0u, -1, 0);

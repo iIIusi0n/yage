@@ -35,20 +35,18 @@ void main(tensor z, tensor ids, tensor w, tensor scales, tensor out, float clamp
         } else {
             const int5 zc = {0, t, 0, 0, 0};
             const yage_acc256 acc = yage_mxfp4_gemv256_range(z, zc, w, scales, c0, e, 0, latent);
-            float128 parts[2] = {acc.lo, acc.hi};
-#pragma unroll
-            for (int part = 0; part < 2; ++part) {
-                const int5 oc = {c0 + 128 * part, j, t, 0, 0};
-                float128 h = v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(parts[part]));
-                h.v1 = v_tanh_f32(h.v1 * inv_clamp) * clamp;
-                h.v2 = v_tanh_f32(h.v2 * inv_clamp) * clamp;
-                float128 c = v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(h));
-                c.v1 = v_f32_max_b(c.v1, 0.0f);
-                c.v2 = v_f32_max_b(c.v2, 0.0f);
-                c.v1 = c.v1 * c.v1;
-                c.v2 = c.v2 * c.v2;
-                v_bf16_st_tnsr(oc, out, v_convert_f32_to_bf16_all_b(c));
-            }
+            // Round to BF16, clamp positive half through tanh, square in BF16 (exact vs f32->bf16). Avoid local array
+            // indexing so acc.lo and acc.hi stay in VRF without VLM spills.
+            float128 h0 = v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(acc.lo));
+            float128 h1 = v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(acc.hi));
+            h0.v1 = v_tanh_f32(v_f32_max_b(h0.v1 * inv_clamp, 0.0f)) * clamp;
+            h0.v2 = v_tanh_f32(v_f32_max_b(h0.v2 * inv_clamp, 0.0f)) * clamp;
+            h1.v1 = v_tanh_f32(v_f32_max_b(h1.v1 * inv_clamp, 0.0f)) * clamp;
+            h1.v2 = v_tanh_f32(v_f32_max_b(h1.v2 * inv_clamp, 0.0f)) * clamp;
+            const bfloat128 c_lo = v_convert_f32_to_bf16_all_b(h0);
+            const bfloat128 c_hi = v_convert_f32_to_bf16_all_b(h1);
+            v_bf16_st_tnsr((int5){c0, j, t, 0, 0}, out, v_bf16_mul_b(c_lo, c_lo));
+            v_bf16_st_tnsr((int5){c0 + 128, j, t, 0, 0}, out, v_bf16_mul_b(c_hi, c_hi));
         }
         if (++g == groups) {
             g = 0;

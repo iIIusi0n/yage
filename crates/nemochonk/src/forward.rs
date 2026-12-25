@@ -203,25 +203,20 @@ pub enum Taps {
     All,
 }
 
-/// Synapse runs each engine's nodes in creation order, so a MoE block's routed experts (TPC), which depend only on
-/// the block input, are created before the mixer and overlap its projections (MME). Up to this many tokens their
-/// second GEMM ends in time too; beyond, it would keep the mixer's kernels waiting and is created after the shared
-/// expert.
-const EXPERTS_UNDER_PROJECTION: u64 = 2;
-
 /// The routed experts of one MoE block between `Forward::moe_experts` and `Forward::moe_latent_out`.
 struct Experts {
     ids: TensorId,
     weights: TensorId,
     rest: ExpertsRest,
-    y: TensorId,
+    /// `latent_out` (for MME or tapped graphs) or `latent_normed` (when combine + RMSNorm are fused).
+    out: TensorId,
 }
 
 enum ExpertsRest {
-    /// The second GEMM, from the first one's activations and the weights `w2` and their scales.
-    Down { act: TensorId, w2: TensorId, s2: TensorId },
+    /// The second GEMM, split across MME stages (`partials` already computed for chunks `0..next_chunk`).
+    Down { act: TensorId, w2: TensorId, s2: TensorId, total: u64, next_chunk: u64, partials: Vec<TensorId> },
     /// The second GEMM's combine, from its partial sums.
-    Combine(TensorId),
+    Combine(Vec<TensorId>),
     /// Nothing: the MME ran both GEMMs.
     Norm,
 }
@@ -404,26 +399,40 @@ impl<'a> Forward<'a> {
             let w = norm_of(self, ReadPoint::Attention(b))?;
             norm::rms_norm(&mut self.graph, x0, w, xn, eps)?;
             let seqs = self.mqa_seqs()?;
-            self.store_kv(b, xn, seqs)?;
-            self.store_index(b, xn, seqs)?;
+            let kv_idx = self.project_kv_idx(b, xn)?;
+            self.store_projected_kv(b, kv_idx, seqs)?;
+            self.store_projected_index(b, kv_idx, seqs)?;
             return Ok(None);
         }
-        // The routed experts first: see EXPERTS_UNDER_PROJECTION.
+        // Compute both norms of x0 (and q_norm for full-DSA drafts) before starting the routed experts so
+        // sparse_mqa's MME projections overlap moe_up, and run moe_down under shared_expert.
         let sc = self.rows(&ReadPoint::Shortcut(b).tensor_name(), d, false)?;
         let w = norm_of(self, ReadPoint::Shortcut(b))?;
         norm::rms_norm(&mut self.graph, x0, w, sc, eps)?;
-        let experts = self.moe_experts(b, sc)?;
-        let yn = self.moe_latent_out(b, &experts)?;
         let xn = self.rows(&ReadPoint::Attention(b).tensor_name(), d, false)?;
         let w = norm_of(self, ReadPoint::Attention(b))?;
         norm::rms_norm(&mut self.graph, x0, w, xn, eps)?;
-        let attention = self.sparse_mqa(b, xn)?;
+        let qn = if self.shape.draft_window().is_some() { None } else { Some(self.index_q_norm(b, xn)?) };
+        let mut experts = self.moe_experts(b, sc, 0)?;
+        let attention = self.sparse_mqa(b, xn, qn)?;
+        let split_down = self.tokens < moe::MME_THRESHOLD
+            && self.taps != Taps::All
+            && moe::down_chunks(self.cfg.moe.expert_hidden as u64) == 4;
+        if split_down {
+            // Overlap chunks 0..2 with mixer_out (12.5 us MME).
+            self.advance_moe_down(&mut experts, 2, ".a")?;
+        }
         let r1 = self.rows(&format!("block.{b}.streams_mid"), d, false)?;
         let fi = self.rows(&ReadPoint::Ffn(b).tensor_name(), d, false)?;
         let w = norm_of(self, ReadPoint::Ffn(b))?;
         norm::add_rms_norm(&mut self.graph, &[attention, x0], w, r1, fi, eps)?;
-        let routed = self.latent_up(b, yn)?;
-        let shared = self.shared_expert(b, fi)?;
+        let (shared, routed) = if split_down {
+            self.shared_and_routed(b, fi, &mut experts, 2)?
+        } else {
+            let shared = self.shared_expert(b, fi)?;
+            let yn = self.moe_latent_out(b, &experts)?;
+            (shared, self.latent_up(b, yn)?)
+        };
         let sum = self.rows(&format!("block.{b}.streams"), d, false)?;
         let out = self.rows("mtp.out", d, true)?;
         let w = self.weight("mtp.norm", DType::BF16, &[d])?;
@@ -458,38 +467,62 @@ impl<'a> Forward<'a> {
         for b in blocks {
             self.graph.boundary();
             let block = &self.cfg.blocks[b];
-            // The routed experts first: see EXPERTS_UNDER_PROJECTION.
-            let experts = match (block.ffn, reads.get(1)) {
-                (Ffn::Moe, Some(&sc)) => Some(self.moe_experts(b, sc)?),
+            // For sparse-MQA + MoE blocks, compute q_norm before moe_up so idx.qi runs alongside wq/wkv_idx.
+            let pre_qn = if block.mixer == Mixer::SparseMqa && block.ffn == Ffn::Moe {
+                Some(self.index_q_norm(b, reads[0])?)
+            } else {
+                None
+            };
+            // Split moe_down's 4 input chunks across the block's MME GEMMs (gdp.proj / mixer_out / shared_ffn.h /
+            // shared) so none of those GEMMs run alone on the MME while TPC waits on creation order.
+            let can_split = self.tokens < moe::MME_THRESHOLD
+                && self.taps != Taps::All
+                && moe::down_chunks(self.cfg.moe.expert_hidden as u64) == 4;
+            let (early_chunks, mixer_out_chunks, shared_h_chunks) = if !can_split {
+                (0u64, 0u64, 0u64)
+            } else if self.tokens == 1 && block.mixer == Mixer::Gdp {
+                // T=1 GDP: 2 chunks fit inside gdp.proj's remaining window, 2 under shared_ffn.h, combine under shared.
+                (2, 0, 2)
+            } else if self.tokens == 1 {
+                // T=1 SMQA: 2 chunks under mixer_out (12.5 us), 2 under shared_ffn.h (12.6 us), combine under shared.
+                (0, 2, 2)
+            } else if self.tokens == 2 && block.mixer == Mixer::Gdp {
+                // T=2 GDP: all 4 chunks fit under gdp.proj + overlap mixer_out.
+                (4, 0, 0)
+            } else {
+                // T>=3 (and T=2 SMQA): keep moe_down unsplit under shared to preserve Synapse SRAM bundles.
+                (0, 0, 0)
+            };
+            let mut experts = match (block.ffn, reads.get(1)) {
+                (Ffn::Moe, Some(&sc)) => Some(self.moe_experts(b, sc, early_chunks)?),
                 (Ffn::Moe, None) => unreachable!("an MoE block reads its shortcut"),
                 _ => None,
             };
             let update = match block.mixer {
                 Mixer::Gdp => self.gdp(b, reads[0])?,
-                Mixer::SparseMqa => self.sparse_mqa(b, reads[0])?,
+                Mixer::SparseMqa => self.sparse_mqa(b, reads[0], pre_qn)?,
             };
-            let late = experts.as_ref().is_some_and(|x| matches!(x.rest, ExpertsRest::Down { .. }));
-            let mut routed = None;
-            if let (Some(x), false) = (&experts, late) {
-                let yn = self.moe_latent_out(b, x)?;
-                routed = Some(self.latent_up(b, yn)?);
+            if let Some(x) = experts.as_mut()
+                && mixer_out_chunks > 0
+            {
+                self.advance_moe_down(x, mixer_out_chunks, ".a")?;
             }
             let (s, r) = self.step(&steps[next], streams, Some((update, None)), next == last)?;
             (streams, reads, next) = (s.expect("a write step"), r, next + 1);
             if block.ffn == Ffn::None {
                 continue;
             }
-            let shared = match block.ffn {
-                Ffn::Moe => Some(self.shared_expert(b, reads[0])?),
-                _ => None,
-            };
-            if let (Some(x), true) = (&experts, late) {
-                let yn = self.moe_latent_out(b, x)?;
-                routed = Some(self.latent_up(b, yn)?);
-            }
-            let update = match (block.ffn, routed) {
+            let update = match (block.ffn, experts.as_mut()) {
                 (Ffn::Dense, _) => (self.dense_ffn(b, reads[0])?, None),
-                (Ffn::Moe, Some(routed)) => (routed, shared),
+                (Ffn::Moe, Some(x)) if can_split => {
+                    let (shared, routed) = self.shared_and_routed(b, reads[0], x, shared_h_chunks)?;
+                    (routed, Some(shared))
+                }
+                (Ffn::Moe, Some(x)) => {
+                    let shared = self.shared_expert(b, reads[0])?;
+                    let yn = self.moe_latent_out(b, x)?;
+                    (self.latent_up(b, yn)?, Some(shared))
+                }
                 _ => unreachable!("routed experts exist exactly for MoE blocks"),
             };
             let (s, r) = self.step(&steps[next], streams, Some(update), next == last)?;
@@ -587,7 +620,7 @@ impl<'a> Forward<'a> {
 
     /// The sparse-MQA mixer of block `b` on its normed input `xn` (sparse_mqa.md §7). The new tokens' K/V and indexer
     /// keys go into the caches first, so each token attends to its own.
-    fn sparse_mqa(&mut self, b: usize, xn: TensorId) -> Result<TensorId> {
+    fn sparse_mqa(&mut self, b: usize, xn: TensorId, pre_qn: Option<TensorId>) -> Result<TensorId> {
         let a = self.cfg.attention;
         let (d, l, width) = (self.cfg.dim, self.shape.context as u64, a.heads * a.head_dim);
         let (w, tap) = (format!("b{b}.smqa"), format!("block.{b}.smqa"));
@@ -596,9 +629,9 @@ impl<'a> Forward<'a> {
         let wq = self.weight(&format!("{w}.wq"), DType::BF16, &[width, d])?;
         let q = self.rows(&format!("{tap}.q"), width, false)?;
         self.graph.gemm(xn, wq, q, false, true)?;
-        let kv = self.project_kv(b, xn)?;
-        let (list, count) = self.select(b, xn, seqs)?;
-        let kv_cache = self.store_projected_kv(b, kv, seqs)?;
+        let kv_idx = self.project_kv_idx(b, xn)?;
+        let (list, count) = self.select(b, xn, kv_idx, pre_qn, seqs)?;
+        let kv_cache = self.store_projected_kv(b, kv_idx, seqs)?;
         let attn = self.rows(&format!("{tap}.attn_out"), width, false)?;
         let sm_scale_log2 = ((a.head_dim as f64).powf(-0.5) * std::f64::consts::LOG2_E) as f32;
         if self.shape.attention_prefill() {
@@ -618,47 +651,61 @@ impl<'a> Forward<'a> {
         self.shared(self.seqs, DType::I32, &shape)
     }
 
-    /// The new tokens' keys and values of block `b`, `[T, 2 DH]`.
-    fn project_kv(&mut self, b: usize, xn: TensorId) -> Result<TensorId> {
-        let (d, width) = (self.cfg.dim, 2 * self.cfg.attention.head_dim);
-        let wkv = self.weight(&format!("b{b}.smqa.wkv"), DType::BF16, &[width, d])?;
-        let kv = self.rows(&format!("block.{b}.smqa.kv"), width, false)?;
+    /// The new tokens' stacked K, V, indexer K and indexer head weights of block `b`, `[T, 2 DH + DI + HI]`.
+    fn project_kv_idx(&mut self, b: usize, xn: TensorId) -> Result<TensorId> {
+        let a = self.cfg.attention;
+        let (d, width) = (self.cfg.dim, 2 * a.head_dim + a.index_head_dim + a.index_heads);
+        let wkv = self.weight(&format!("b{b}.smqa.wkv_idx"), DType::BF16, &[width, d])?;
+        let kv = self.rows(&format!("block.{b}.smqa.kv_idx"), width, false)?;
         self.graph.gemm(xn, wkv, kv, false, true)?;
         Ok(kv)
     }
 
-    /// [`Self::project_kv`]'s rows into block `b`'s cache. Returns the updated cache.
-    fn store_projected_kv(&mut self, b: usize, kv: TensorId, seqs: TensorId) -> Result<smqa::Fp8Cache> {
+    /// [`Self::project_kv_idx`]'s K/V columns `[0, 2 DH)` into block `b`'s cache. Returns the updated cache.
+    fn store_projected_kv(&mut self, b: usize, kv_idx: TensorId, seqs: TensorId) -> Result<smqa::Fp8Cache> {
         let cache = self.fp8_cache(&format!("b{b}.smqa.kv"), 2 * self.cfg.attention.head_dim)?;
-        Ok(smqa::fp8_store(&mut self.graph, kv, seqs, cache)?)
+        Ok(smqa::fp8_store(&mut self.graph, kv_idx, seqs, cache)?)
     }
 
-    fn store_kv(&mut self, b: usize, xn: TensorId, seqs: TensorId) -> Result<smqa::Fp8Cache> {
-        let kv = self.project_kv(b, xn)?;
-        self.store_projected_kv(b, kv, seqs)
-    }
-
-    /// The new tokens' indexer keys of block `b` into its cache. Returns the updated cache.
-    fn store_index(&mut self, b: usize, xn: TensorId, seqs: TensorId) -> Result<smqa::Fp8Cache> {
+    /// LayerNorm of `xn` for the indexer query (`block.<b>.idx.q_norm`).
+    fn index_q_norm(&mut self, b: usize, xn: TensorId) -> Result<TensorId> {
         let a = self.cfg.attention;
-        let (d, di) = (self.cfg.dim, a.index_head_dim);
+        let d = self.cfg.dim;
         let (w, itap) = (format!("b{b}.smqa"), format!("block.{b}.idx"));
-        let wk = self.weight(&format!("{w}.index_wk"), DType::BF16, &[di, d])?;
-        let ki = self.rows(&format!("{itap}.k"), di, false)?;
-        self.graph.gemm(xn, wk, ki, false, true)?;
+        let (qn_w, qn_b) = (
+            self.weight(&format!("{w}.q_norm.w"), DType::BF16, &[d])?,
+            self.weight(&format!("{w}.q_norm.b"), DType::BF16, &[d])?,
+        );
+        let qn = self.rows(&format!("{itap}.q_norm"), d, false)?;
+        norm::layer_norm(&mut self.graph, xn, qn_w, qn_b, qn, a.index_norm_eps)?;
+        Ok(qn)
+    }
+
+    /// [`Self::project_kv_idx`]'s indexer K columns `[2 DH, 2 DH + DI)` into block `b`'s index cache.
+    fn store_projected_index(&mut self, b: usize, kv_idx: TensorId, seqs: TensorId) -> Result<smqa::Fp8Cache> {
+        let a = self.cfg.attention;
+        let (kv_w, di) = (2 * a.head_dim, a.index_head_dim);
+        let (w, itap) = (format!("b{b}.smqa"), format!("block.{b}.idx"));
         let (kn_w, kn_b) = (
             self.weight(&format!("{w}.k_norm.w"), DType::BF16, &[di])?,
             self.weight(&format!("{w}.k_norm.b"), DType::BF16, &[di])?,
         );
         let kn = self.rows(&format!("{itap}.k_norm"), di, false)?;
-        norm::layer_norm(&mut self.graph, ki, kn_w, kn_b, kn, a.index_norm_eps)?;
+        norm::layer_norm_slice(&mut self.graph, kv_idx, kv_w, kn_w, kn_b, kn, a.index_norm_eps)?;
         let index_cache = self.index_cache(&format!("{w}.index"))?;
         Ok(smqa::index_store(&mut self.graph, kn, seqs, index_cache)?)
     }
 
     /// The indexer of block `b`: stores the new tokens' keys and selects each token's cache rows. Returns the rows
     /// `[T, K]` and their counts `[T]`, or instead of the counts the membership mask `[T, L]` of a one-page prefill.
-    fn select(&mut self, b: usize, xn: TensorId, seqs: TensorId) -> Result<(TensorId, TensorId)> {
+    fn select(
+        &mut self,
+        b: usize,
+        xn: TensorId,
+        kv_idx: TensorId,
+        pre_qn: Option<TensorId>,
+        seqs: TensorId,
+    ) -> Result<(TensorId, TensorId)> {
         let a = self.cfg.attention;
         let (t, d, l) = (self.tokens, self.cfg.dim, self.shape.context as u64);
         let (hi, di) = (a.index_heads, a.index_head_dim);
@@ -668,32 +715,28 @@ impl<'a> Forward<'a> {
         let qi = if window.is_some() {
             None
         } else {
-            let (qn_w, qn_b) = (
-                self.weight(&format!("{w}.q_norm.w"), DType::BF16, &[d])?,
-                self.weight(&format!("{w}.q_norm.b"), DType::BF16, &[d])?,
-            );
-            let qn = self.rows(&format!("{itap}.q_norm"), d, false)?;
-            norm::layer_norm(&mut self.graph, xn, qn_w, qn_b, qn, a.index_norm_eps)?;
+            let qn = match pre_qn {
+                Some(qn) => qn,
+                None => self.index_q_norm(b, xn)?,
+            };
             let wq_b = self.weight(&format!("{w}.wq_b"), DType::BF16, &[hi * di, d])?;
             let qi = self.rows(&format!("{itap}.qi"), hi * di, false)?;
             self.graph.gemm(qn, wq_b, qi, false, true)?;
             Some(qi)
         };
-        let index_cache = self.store_index(b, xn, seqs)?;
+        let index_cache = self.store_projected_index(b, kv_idx, seqs)?;
         let Some(qi) = qi else {
             let list = self.graph.internal("mtp.window", DType::I32, &[1, window.expect("windowed draft")])?;
             let count = self.graph.internal("mtp.count", DType::I32, &[1])?;
             mtp::window(&mut self.graph, seqs, list, count)?;
             return Ok((list, count));
         };
-        let hw_w = self.weight(&format!("{w}.index_weights"), DType::BF16, &[hi, d])?;
-        let head_weights = self.rows(&format!("{itap}.weights"), hi, false)?;
-        self.graph.gemm(xn, hw_w, head_weights, false, true)?;
 
         let weight_scale = ((di as f64).powf(-0.5) * (hi as f64).powf(-0.5)) as f32;
         let iq_f8 = self.graph.internal(&format!("{itap}.iq_f8"), DType::F8E4M3, &[t * hi as u64, di as u64])?;
         let w_eff = self.graph.internal(&format!("{itap}.w_eff"), DType::F32, &[t, hi as u64])?;
-        smqa::index_q_quant(&mut self.graph, qi, head_weights, iq_f8, w_eff, weight_scale)?;
+        let w_col = 2 * a.head_dim + di;
+        smqa::index_q_quant_slice(&mut self.graph, qi, kv_idx, w_col, iq_f8, w_eff, weight_scale)?;
         let selection = self.taps == Taps::Selection;
         let list = self.activation(&format!("{itap}.list"), DType::I32, &[t, a.index_topk as u64], selection)?;
         // The context holds more keys than the indexer keeps.
@@ -739,9 +782,9 @@ impl<'a> Forward<'a> {
         Ok(out)
     }
 
-    /// The routed half of the latent MoE of block `b` (moe_quant.md §3) up to the experts' first GEMM: router, latent
-    /// down projection and routed experts, all reading the shortcut `sc`; `moe_latent_out` finishes it.
-    fn moe_experts(&mut self, b: usize, sc: TensorId) -> Result<Experts> {
+    /// The routed half of the latent MoE of block `b` (moe_quant.md §3) up to the experts' first GEMM (plus
+    /// `early_chunks` of the second GEMM when hiding under `gdp.proj`).
+    fn moe_experts(&mut self, b: usize, sc: TensorId, early_chunks: u64) -> Result<Experts> {
         let m = self.cfg.moe;
         let (t, d) = (self.tokens, self.cfg.dim);
         let (e, j, l, f) = (m.experts, m.experts_per_token, m.latent, m.expert_hidden);
@@ -762,33 +805,144 @@ impl<'a> Forward<'a> {
         let s1 = self.weight(&format!("{w}.w1_scales"), DType::U8, &[e, l / 32, f])?;
         let w2 = self.weight(&format!("{w}.w2"), DType::U8, &[e, f / 2, l])?;
         let s2 = self.weight(&format!("{w}.w2_scales"), DType::U8, &[e, f / 32, l])?;
-        let y = self.rows(&format!("{tap}.latent_out"), l, false)?;
+        let fuse_norm = t < moe::MME_THRESHOLD && self.taps != Taps::All;
+        let out = self.rows(
+            &format!("{tap}.{}", if fuse_norm { "latent_normed" } else { "latent_out" }),
+            l,
+            false,
+        )?;
         let rest = if t >= moe::MME_THRESHOLD {
-            moe::experts_mme(&mut self.graph, z, ids, weights, w1, s1, w2, s2, y, self.cfg.clamp_scale)?;
+            moe::experts_mme(&mut self.graph, z, ids, weights, w1, s1, w2, s2, out, self.cfg.clamp_scale)?;
             ExpertsRest::Norm
         } else {
             let act = self.graph.internal(&format!("{tap}.act"), DType::BF16, &[t, j as u64, f as u64])?;
             moe::up(&mut self.graph, z, ids, w1, s1, act, self.cfg.clamp_scale)?;
-            if t <= EXPERTS_UNDER_PROJECTION {
-                ExpertsRest::Combine(moe::down_partial(&mut self.graph, act, ids, w2, s2, y)?)
+            let total = moe::down_chunks(f as u64);
+            let mut partials = Vec::new();
+            let mut next_chunk = 0u64;
+            if early_chunks > 0 && early_chunks <= total {
+                partials.push(moe::down_partial_slice(
+                    &mut self.graph,
+                    act,
+                    ids,
+                    w2,
+                    s2,
+                    out,
+                    0,
+                    early_chunks,
+                    total,
+                    ".0",
+                )?);
+                next_chunk = early_chunks;
+            }
+            if next_chunk == total {
+                ExpertsRest::Combine(partials)
             } else {
-                ExpertsRest::Down { act, w2, s2 }
+                ExpertsRest::Down { act, w2, s2, total, next_chunk, partials }
             }
         };
-        Ok(Experts { ids, weights, rest, y })
+        Ok(Experts { ids, weights, rest, out })
+    }
+
+    /// Emits `count` more chunks of `moe_down` in creation order right here so they overlap an enclosing MME GEMM.
+    fn advance_moe_down(&mut self, x: &mut Experts, count: u64, tag: &str) -> Result<()> {
+        let ExpertsRest::Down { act, w2, s2, total, next_chunk, partials } = &mut x.rest else {
+            return Ok(());
+        };
+        let take = count.min(*total - *next_chunk);
+        if take == 0 {
+            return Ok(());
+        }
+        let partial = moe::down_partial_slice(
+            &mut self.graph,
+            *act,
+            x.ids,
+            *w2,
+            *s2,
+            x.out,
+            *next_chunk,
+            take,
+            *total,
+            tag,
+        )?;
+        partials.push(partial);
+        *next_chunk += take;
+        if *next_chunk == *total {
+            let done = std::mem::take(partials);
+            x.rest = ExpertsRest::Combine(done);
+        }
+        Ok(())
+    }
+
+    /// Interleaves the shared expert (`w1`, `clamped_relu2`, `w2`) with the remaining chunks of `moe_down` and
+    /// `moe_combine_norm` so both `shared_ffn.h` and `shared` overlap TPC work on the MME.
+    fn shared_and_routed(
+        &mut self,
+        b: usize,
+        fi: TensorId,
+        x: &mut Experts,
+        shared_h_chunks: u64,
+    ) -> Result<(TensorId, TensorId)> {
+        let (d, f) = (self.cfg.dim, self.cfg.moe.expert_hidden);
+        let (weights, scratch) = (format!("b{b}.moe.shared"), format!("block.{b}.moe.shared_ffn"));
+        let w1 = self.weight(&format!("{weights}.w1"), DType::BF16, &[f, d])?;
+        let w2 = self.weight(&format!("{weights}.w2"), DType::BF16, &[d, f])?;
+        let h = self.rows(&format!("{scratch}.h"), f, false)?;
+        self.graph.gemm(fi, w1, h, false, true)?;
+        if shared_h_chunks > 0 {
+            self.advance_moe_down(x, shared_h_chunks, ".b")?;
+        }
+        let a = self.rows(&format!("{scratch}.act"), f, false)?;
+        ffn::clamped_relu2(&mut self.graph, h, a, self.cfg.clamp_scale)?;
+        let shared = self.rows(&format!("block.{b}.moe.shared"), d, false)?;
+        self.graph.gemm(a, w2, shared, false, true)?;
+        let yn = self.moe_latent_out(b, x)?;
+        let routed = self.latent_up(b, yn)?;
+        Ok((shared, routed))
     }
 
     /// The rest of the routed half: what is left of the experts' second GEMM and the normed latent output.
     fn moe_latent_out(&mut self, b: usize, x: &Experts) -> Result<TensorId> {
         let l = self.cfg.moe.latent;
-        match x.rest {
-            ExpertsRest::Down { act, w2, s2 } => moe::down(&mut self.graph, act, x.ids, x.weights, w2, s2, x.y)?,
-            ExpertsRest::Combine(partial) => moe::combine(&mut self.graph, partial, x.ids, x.weights, x.y)?,
+        let latent_norm = self.weight(&format!("b{b}.moe.latent_norm"), DType::BF16, &[l])?;
+        let fuse_norm = !matches!(x.rest, ExpertsRest::Norm) && self.taps != Taps::All;
+        if fuse_norm {
+            let mut partials = match &x.rest {
+                ExpertsRest::Down { act, w2, s2, total, next_chunk, partials } => {
+                    let mut all = partials.clone();
+                    if *next_chunk < *total {
+                        all.push(moe::down_partial_slice(
+                            &mut self.graph,
+                            *act,
+                            x.ids,
+                            *w2,
+                            *s2,
+                            x.out,
+                            *next_chunk,
+                            *total - *next_chunk,
+                            *total,
+                            ".c",
+                        )?);
+                    }
+                    all
+                }
+                ExpertsRest::Combine(partials) => partials.clone(),
+                ExpertsRest::Norm => unreachable!(),
+            };
+            debug_assert!(!partials.is_empty());
+            if partials.len() > 3 {
+                partials.truncate(3);
+            }
+            moe::combine_norm_parts(&mut self.graph, &partials, x.ids, x.weights, latent_norm, x.out, self.cfg.norm_eps)?;
+            return Ok(x.out);
+        }
+        match &x.rest {
+            ExpertsRest::Down { act, w2, s2, .. } => moe::down(&mut self.graph, *act, x.ids, x.weights, *w2, *s2, x.out)?,
+            ExpertsRest::Combine(partials) => moe::combine(&mut self.graph, partials[0], x.ids, x.weights, x.out)?,
             ExpertsRest::Norm => {}
         }
-        let latent_norm = self.weight(&format!("b{b}.moe.latent_norm"), DType::BF16, &[l])?;
         let yn = self.rows(&format!("block.{b}.moe.latent_normed"), l, false)?;
-        norm::rms_norm(&mut self.graph, x.y, latent_norm, yn, self.cfg.norm_eps)?;
+        norm::rms_norm(&mut self.graph, x.out, latent_norm, yn, self.cfg.norm_eps)?;
         Ok(yn)
     }
 

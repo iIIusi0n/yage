@@ -8,7 +8,7 @@ use std::path::Path;
 
 use checkpoint::Checkpoint;
 use half::bf16;
-use hpu::{Device, DeviceBuffer, Recipe, Stream, Transfer};
+use hpu::{Device, DeviceBuffer, Event, Recipe, Stream, Transfer};
 use nemochonk::forward::{MAX_STEP_SEQUENCES, PAGE_ROWS, STATE_SLOTS, VERIFY_ID_STRIDE, pages, seqs_row};
 use nemochonk::{
     Config, Pool, Resident, StepShape, Vision, cache_rows, load_blocks, load_caches, load_head, load_mtp, page_bytes,
@@ -116,8 +116,13 @@ struct Sequence {
 pub struct Model {
     cfg: Config,
     stream: Stream,
+    evict_stream: Stream,
+    evict_ready: Event,
+    evict_done: Event,
     transfer: Transfer,
     staging: Option<Staging>,
+    evict_staging: Option<Staging>,
+    evict_inflight: Option<Vec<(usize, usize)>>,
     resident: Resident,
     serving: bool,
     recipes: HashMap<Key, Recipe>,
@@ -170,6 +175,9 @@ impl Model {
         let ckpt = Checkpoint::open(dir)?;
         let device = Device::acquire()?;
         let stream = Stream::new(&device)?;
+        let evict_stream = Stream::new(&device)?;
+        let evict_ready = Event::new_sync(&device)?;
+        let evict_done = Event::new_sync(&device)?;
         let mut transfer = Transfer::new(&device, 64 << 20)?;
         let mut resident = Resident::new();
         let mut pool = Pool { slots: sequences + 1, pages: 0 };
@@ -208,8 +216,13 @@ impl Model {
             depth: cfg_depth(&cfg).min(DEFAULT_DRAFT_DEPTH),
             cfg,
             stream,
+            evict_stream,
+            evict_ready,
+            evict_done,
             transfer,
             staging: None,
+            evict_staging: None,
+            evict_inflight: None,
             resident,
             serving: false,
             recipes: HashMap::new(),

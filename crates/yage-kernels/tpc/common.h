@@ -1,6 +1,34 @@
 // Shared TPC helpers. Accuracy over speed: these feed rounding points that must match the reference.
 #pragma once
 
+// Undefined vector incomes for unpredicated shuffles/moves writing every lane (avoids extra income MOVs).
+static inline float64 yage_undef_f32(void)
+{
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wuninitialized"
+    float64 x;
+    return x;
+#pragma clang diagnostic pop
+}
+
+static inline int64 yage_undef_i32(void)
+{
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wuninitialized"
+    int64 x;
+    return x;
+#pragma clang diagnostic pop
+}
+
+static inline bfloat128 yage_undef_bf16(void)
+{
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wuninitialized"
+    bfloat128 x;
+    return x;
+#pragma clang diagnostic pop
+}
+
 // 1/sqrt(x) for positive normal x, close to correctly rounded: bit-trick seed, three Newton steps, then a final
 // correction that accounts for the rounding of the squared estimate. A one-ulp error would flip BF16 ties.
 static inline float64 yage_rsqrt(float64 value)
@@ -17,17 +45,18 @@ static inline float64 yage_rsqrt(float64 value)
     return v_f32_mac_b(estimate * 0.5f, correction, estimate);
 }
 
-// Sum of the 64 lanes, broadcast to every lane.
+// Sum of the 64 lanes, broadcast to every lane. The 3-stage XOR butterfly matches ((0+1)+(2+3))+((4+5)+(6+7)) bit-for-bit.
 static inline float64 yage_lane_sum(float64 value)
 {
-    value += v_f32_mov_dual_group_all_b(value, 0xffffffff, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), 0);
-    value += v_f32_mov_dual_group_all_b(value, 0xffffffff, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), 0);
-    value += v_f32_mov_group_b(value, 0xffffffff, 63, 0);
-    const float64 a = v_f32_shuffle_b(value, (uchar256)0x80, 0, value) + v_f32_shuffle_b(value, (uchar256)0x81, 0, value);
-    const float64 b = v_f32_shuffle_b(value, (uchar256)0x82, 0, value) + v_f32_shuffle_b(value, (uchar256)0x83, 0, value);
-    const float64 c = v_f32_shuffle_b(value, (uchar256)0x84, 0, value) + v_f32_shuffle_b(value, (uchar256)0x85, 0, value);
-    const float64 d = v_f32_shuffle_b(value, (uchar256)0x86, 0, value) + v_f32_shuffle_b(value, (uchar256)0x87, 0, value);
-    return (a + b) + (c + d);
+    const uchar256 lane_b = read_lane_id_1b_b() >> 2;
+    const uchar256 own = (unsigned char)0x80 | ((lane_b & (unsigned char)8) << 2) | (lane_b & (unsigned char)7);
+    value += v_f32_mov_dual_group_all_b(value, 0xffffffff, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), yage_undef_f32());
+    value += v_f32_mov_dual_group_all_b(value, 0xffffffff, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), yage_undef_f32());
+    value += v_f32_mov_group_b(value, 0xffffffff, 63, yage_undef_f32());
+    value += v_f32_shuffle_b(value, own ^ (unsigned char)1, 0, yage_undef_f32());
+    value += v_f32_shuffle_b(value, own ^ (unsigned char)2, 0, yage_undef_f32());
+    value += v_f32_shuffle_b(value, own ^ (unsigned char)4, 0, yage_undef_f32());
+    return value;
 }
 
 // x / d, correctly rounded except in rare double-rounding cases (one Newton correction of x * fl(1/d)).
@@ -144,14 +173,17 @@ static inline float64 yage_round_bf16(float64 x)
 #define YAGE_LANE_REDUCE(name, op)                                                                                    \
     static inline float64 name(float64 value)                                                                          \
     {                                                                                                                  \
-        value = op(value, v_f32_mov_dual_group_all_b(value, 0xffffffff, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), 0));            \
-        value = op(value, v_f32_mov_dual_group_all_b(value, 0xffffffff, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), 0));            \
-        value = op(value, v_f32_mov_group_b(value, 0xffffffff, 63, 0));                                                \
-        const float64 a = op(v_f32_shuffle_b(value, (uchar256)0x80, 0, value), v_f32_shuffle_b(value, (uchar256)0x81, 0, value)); \
-        const float64 b = op(v_f32_shuffle_b(value, (uchar256)0x82, 0, value), v_f32_shuffle_b(value, (uchar256)0x83, 0, value)); \
-        const float64 c = op(v_f32_shuffle_b(value, (uchar256)0x84, 0, value), v_f32_shuffle_b(value, (uchar256)0x85, 0, value)); \
-        const float64 d = op(v_f32_shuffle_b(value, (uchar256)0x86, 0, value), v_f32_shuffle_b(value, (uchar256)0x87, 0, value)); \
-        return op(op(a, b), op(c, d));                                                                                 \
+        const uchar256 lane_b = read_lane_id_1b_b() >> 2;                                                              \
+        const uchar256 own = (unsigned char)0x80 | ((lane_b & (unsigned char)8) << 2) | (lane_b & (unsigned char)7);   \
+        value = op(value, v_f32_mov_dual_group_all_b(value, 0xffffffff, 1, 0, 3, 2, MkWrA(3, 3, 3, 3),                 \
+                                                     yage_undef_f32()));                                               \
+        value = op(value, v_f32_mov_dual_group_all_b(value, 0xffffffff, 2, 3, 0, 1, MkWrA(3, 3, 3, 3),                 \
+                                                     yage_undef_f32()));                                               \
+        value = op(value, v_f32_mov_group_b(value, 0xffffffff, 63, yage_undef_f32()));                                 \
+        value = op(value, v_f32_shuffle_b(value, own ^ (unsigned char)1, 0, yage_undef_f32()));                        \
+        value = op(value, v_f32_shuffle_b(value, own ^ (unsigned char)2, 0, yage_undef_f32()));                        \
+        value = op(value, v_f32_shuffle_b(value, own ^ (unsigned char)4, 0, yage_undef_f32()));                        \
+        return value;                                                                                                  \
     }
 #define YAGE_MAX(a, b) v_f32_max_b((a), (b))
 #define YAGE_MIN(a, b) v_f32_min_b((a), (b))
@@ -162,5 +194,6 @@ YAGE_LANE_REDUCE(yage_lane_min, YAGE_MIN)
 // selector picks the upper 16-lane group), then a copy of that dual group to all four. `lane >> 5` must be a constant.
 #define YAGE_BF16_BROADCAST(v, lane)                                                                                  \
     v_bf16_mov_dual_group_all_b(                                                                                       \
-        v_bf16_shuffle_b((v), (uchar256)(unsigned char)(0x80 | (((lane) & 16) << 1) | ((lane) & 15)), 0, (v)),         \
-        0xffffffff, (lane) >> 5, (lane) >> 5, (lane) >> 5, (lane) >> 5, MkWrA(3, 3, 3, 3), 0)
+        v_bf16_shuffle_b((v), (uchar256)(unsigned char)(0x80 | (((lane) & 16) << 1) | ((lane) & 15)), 0,               \
+                         yage_undef_bf16()),                                                                           \
+        0xffffffff, (lane) >> 5, (lane) >> 5, (lane) >> 5, (lane) >> 5, MkWrA(3, 3, 3, 3), yage_undef_bf16())

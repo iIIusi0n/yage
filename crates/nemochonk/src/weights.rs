@@ -199,37 +199,35 @@ impl DenseWeights {
     }
 }
 
-/// A sparse-MQA layer (sparse_mqa.md §1, §3). Effective MXFP8: `wq` `[H·DH, D]`, `wkv` `[2·DH, D]` (K and V stacked:
-/// one GEMM for both), `wo` `[D, H·DH]` and the indexer's `wq_b` `[HI·DI, D]`. BF16: the indexer's `index_wk`
-/// `[DI, D]`, head weights `index_weights` `[HI, D]`, and LayerNorms (weight, bias) of the query `[D]` and key `[DI]`.
+/// A sparse-MQA layer (sparse_mqa.md §1, §3). Effective MXFP8: `wq` `[H·DH, D]`, `wo` `[D, H·DH]`, the indexer's
+/// `wq_b` `[HI·DI, D]`, and `wkv_idx` `[2·DH + DI + HI, D]` stacking K, V (MXFP8), `index_wk` (BF16) and
+/// `index_weights` (BF16) so one GEMM yields all four from `xn`. LayerNorms (weight, bias) of query `[D]` and key `[DI]`.
 #[derive(Clone, Debug)]
 pub(crate) struct SparseMqaWeights {
     pub wq: Vec<bf16>,
-    pub wkv: Vec<bf16>,
+    pub wkv_idx: Vec<bf16>,
     pub wo: Vec<bf16>,
     pub q_norm: (Vec<bf16>, Vec<bf16>),
     pub wq_b: Vec<bf16>,
-    pub index_wk: Vec<bf16>,
-    pub index_weights: Vec<bf16>,
     pub k_norm: (Vec<bf16>, Vec<bf16>),
 }
 
 impl SparseMqaWeights {
     pub fn load(t: &BlockTensors<'_>) -> Result<SparseMqaWeights> {
         let (a, i) = ("attention.", "attention.indexer.");
-        let mut wkv = t.mxfp8(&format!("{a}wk"))?;
-        wkv.extend(t.mxfp8(&format!("{a}wv"))?);
+        let mut wkv_idx = t.mxfp8(&format!("{a}wk"))?;
+        wkv_idx.extend(t.mxfp8(&format!("{a}wv"))?);
+        wkv_idx.extend(t.bf16(&format!("{i}wk.weight"))?);
+        wkv_idx.extend(t.bf16(&format!("{i}weights_proj.weight"))?);
         let pair = |n: &str| -> Result<(Vec<bf16>, Vec<bf16>)> {
             Ok((t.bf16(&format!("{i}{n}.weight"))?, t.bf16(&format!("{i}{n}.bias"))?))
         };
         Ok(SparseMqaWeights {
             wq: t.mxfp8(&format!("{a}wq"))?,
-            wkv,
+            wkv_idx,
             wo: t.mxfp8(&format!("{a}wo"))?,
             q_norm: pair("q_input_norm")?,
             wq_b: t.mxfp8(&format!("{i}wq_b"))?,
-            index_wk: t.bf16(&format!("{i}wk.weight"))?,
-            index_weights: t.bf16(&format!("{i}weights_proj.weight"))?,
             k_norm: pair("k_norm")?,
         })
     }

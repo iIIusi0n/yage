@@ -181,10 +181,10 @@ fn instantiate_fp8_store(node: &Node<'_>) -> Result<Instance, Refusal> {
         }
     }
     let &[out_width, rows] = node.outputs[0].sizes() else { return Err(Refusal::shape("values must be [L, C]")) };
-    let groups = width / GROUP as u64;
-    if !cache_width(width) || out_width != width {
+    let groups = out_width / GROUP as u64;
+    if !cache_width(out_width) || width < out_width {
         return Err(Refusal::shape(format!(
-            "x [T {tokens}, C {width}], values [{rows}, {out_width}]: C = 128 or 256n"
+            "x [T {tokens}, C {width}], values [{rows}, {out_width}]: C_out = 128 or 256n <= C_in"
         )));
     }
     expect("scales", node.outputs[1].sizes(), &[groups, rows])?;
@@ -201,15 +201,15 @@ fn instantiate_fp8_store(node: &Node<'_>) -> Result<Instance, Refusal> {
     // Members split tokens; along a row they take 256-value chunks, declared as whole rows (as in the loader). The
     // cache inputs are not read: they are the memory the outputs update.
     Ok(Instance {
-        index_space: vec![width.div_ceil(2 * GROUP as u64), tokens],
+        index_space: vec![out_width.div_ceil(2 * GROUP as u64), tokens],
         inputs: vec![
             Access::Tiled(vec![DimMap::all(width), DimMap::tile(1, 1)]),
             seqs,
-            Access::Tiled(vec![DimMap::all(width), DimMap::all(rows)]),
+            Access::Tiled(vec![DimMap::all(out_width), DimMap::all(rows)]),
             Access::Tiled(vec![DimMap::all(groups), DimMap::all(rows)]),
         ],
         outputs: vec![
-            Access::Tiled(vec![DimMap::all(width), DimMap::all(rows)]),
+            Access::Tiled(vec![DimMap::all(out_width), DimMap::all(rows)]),
             Access::Tiled(vec![DimMap::all(groups), DimMap::all(rows)]),
         ],
         scalars: vec![0],

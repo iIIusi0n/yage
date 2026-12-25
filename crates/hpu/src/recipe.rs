@@ -33,13 +33,18 @@ impl<'a> From<&'a DeviceBuffer> for Binding<'a> {
     }
 }
 
-/// Launch info of the default bindings. Its name pointers point into `Recipe::names`; `_buffers` keeps the bound
-/// allocations alive.
+/// Pre-resolved launch bindings for one call site of a [`Recipe`]. Its name pointers point into that [`Recipe`]'s
+/// `names`; `_buffers` keeps the bound allocations alive.
 #[derive(Debug)]
-struct Prepared {
+pub struct PreparedLaunch {
+    recipe_handle: sys::synRecipeHandle,
     info: RefCell<Vec<sys::synLaunchTensorInfo>>,
     _buffers: Vec<DeviceBuffer>,
 }
+
+// SAFETY: `PreparedLaunch` is only launched against the `Recipe` whose `handle` matches `recipe_handle` (which
+// owns the immutable `CString` buffers pointed to by `info`); not `Sync`, so one thread at a time.
+unsafe impl Send for PreparedLaunch {}
 
 /// A compiled graph. Launches bind its external tensors, in declaration order, to device memory.
 #[derive(Debug)]
@@ -53,7 +58,7 @@ pub struct Recipe {
     /// Launch names and ids: `tensors`, then `aliases`.
     names: Vec<CString>,
     ids: Vec<u64>,
-    prepared: Option<Prepared>,
+    prepared: Option<PreparedLaunch>,
     workspace_bytes: u64,
     compile_time: Duration,
 }
@@ -186,12 +191,18 @@ impl Recipe {
         Ok(info)
     }
 
-    /// Resolve and validate all default bindings once. Buffer clones retain the allocations.
-    pub fn prepare(&mut self, bindings: &[Binding<'_>]) -> Result<()> {
-        self.prepared = Some(Prepared {
+    /// Resolve and validate bindings into a reusable [`PreparedLaunch`]. Buffer clones retain the allocations.
+    pub fn prepare_launch(&self, bindings: &[Binding<'_>]) -> Result<PreparedLaunch> {
+        Ok(PreparedLaunch {
+            recipe_handle: self.handle,
             info: RefCell::new(self.launch_info(bindings)?),
             _buffers: bindings.iter().map(|b| b.buffer.clone()).collect(),
-        });
+        })
+    }
+
+    /// Resolve and validate all default bindings once. Buffer clones retain the allocations.
+    pub fn prepare(&mut self, bindings: &[Binding<'_>]) -> Result<()> {
+        self.prepared = Some(self.prepare_launch(bindings)?);
         Ok(())
     }
 
@@ -211,24 +222,73 @@ impl Recipe {
         overrides: impl IntoIterator<Item = (&'a str, Binding<'b>)>,
     ) -> Result<()> {
         let prepared = self.prepared.as_ref().ok_or_else(|| invalid("recipe has no bindings".into()))?;
+        self.launch_prepared_inner(
+            stream,
+            workspace,
+            prepared,
+            overrides.into_iter().map(|(name, binding)| {
+                self.index(name).map(|i| (i, binding)).ok_or_else(|| invalid(format!("unknown binding {name}")))
+            }),
+        )
+    }
+
+    /// Launch using a caller-held [`PreparedLaunch`] (for recipes shared across multiple call sites) with optional
+    /// tensor-index overrides.
+    pub fn launch_with<'b>(
+        &self,
+        stream: &Stream,
+        workspace: Option<&DeviceBuffer>,
+        prepared: &PreparedLaunch,
+        overrides: impl IntoIterator<Item = (usize, Binding<'b>)>,
+    ) -> Result<()> {
+        self.launch_prepared_inner(stream, workspace, prepared, overrides.into_iter().map(Ok))
+    }
+
+    fn launch_prepared_inner<'b>(
+        &self,
+        stream: &Stream,
+        workspace: Option<&DeviceBuffer>,
+        prepared: &PreparedLaunch,
+        overrides: impl IntoIterator<Item = Result<(usize, Binding<'b>)>>,
+    ) -> Result<()> {
+        if prepared.recipe_handle != self.handle {
+            return Err(invalid(format!("recipe {}: prepared launch belongs to another recipe", self.name)));
+        }
         let mut info = prepared.info.borrow_mut();
         // Finish consuming and validating the caller's iterator before changing cached addresses.
-        let mut changes = Vec::new();
-        for (name, binding) in overrides {
-            let i = self.index(name).ok_or_else(|| invalid(format!("unknown binding {name}")))?;
-            let address = self.address(&self.tensors[i], binding)?;
-            changes.push((i, address));
+        let mut stack = [(0usize, 0u64); 8];
+        let mut count = 0usize;
+        let mut spill = Vec::new();
+        let mut push = |entry: (usize, u64)| {
+            if count < stack.len() {
+                stack[count] = entry;
+                count += 1;
+            } else {
+                spill.push(entry);
+            }
+        };
+        for item in overrides {
+            let (i, binding) = item?;
+            let spec = self.tensors.get(i).ok_or_else(|| invalid(format!("unknown binding index {i}")))?;
+            let address = self.address(spec, binding)?;
+            push((i, address));
             for (k, (_, base)) in self.aliases.iter().enumerate() {
                 if *base == i {
-                    changes.push((self.tensors.len() + k, address));
+                    push((self.tensors.len() + k, address));
                 }
             }
         }
-        for (i, address) in &mut changes {
+        for (i, address) in &mut stack[..count] {
+            std::mem::swap(&mut info[*i].pTensorAddress, address);
+        }
+        for (i, address) in &mut spill {
             std::mem::swap(&mut info[*i].pTensorAddress, address);
         }
         let result = self.enqueue(stream, workspace, &info);
-        for (i, address) in changes.into_iter().rev() {
+        for (i, address) in spill.into_iter().rev() {
+            info[i].pTensorAddress = address;
+        }
+        for &(i, address) in stack[..count].iter().rev() {
             info[i].pTensorAddress = address;
         }
         result

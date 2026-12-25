@@ -52,25 +52,29 @@ static inline void gates_of(tensor x, tensor a_log, tensor dt_bias, tensor gates
                             int t1, int b)
 {
     const int5 hc = {0, 0, 0, 0, 0};
-    // Lanes past H read the tensors' zero padding; their results are discarded.
-    const float64 rate = part == 0 ? -yage_exp(v_f32_ld_tnsr_b(hc, a_log)) : 0.0f;
-    const float64 bias = v_f32_ld_tnsr_b(hc, dt_bias);
-    const int from = part == 2 ? 64 : 0;
-    for (int t = t0; t < t1; ++t) {
-        int5 c = {logit_col + from, t, b, 0, 0};
-        const float64 logits = yage_bf16_to_f32_linear(v_bf16_ld_tnsr_b(c, x)).v1;
-        float64 g;
-        if (part == 0) {
+    if (part == 0) {
+        // Lanes past H read the tensors' zero padding; their results are discarded.
+        const float64 rate = -yage_exp(v_f32_ld_tnsr_b(hc, a_log));
+        const float64 bias = v_f32_ld_tnsr_b(hc, dt_bias);
+        for (int t = t0; t < t1; ++t) {
+            int5 c = {logit_col, t, b, 0, 0};
+            const float64 logits = yage_bf16_to_f32_linear(v_bf16_ld_tnsr_b(c, x)).v1;
             const float64 decay = rate * yage_softplus(logits + bias);
             const float64 alpha = yage_exp(decay);
             // Lanes 0..31 (128..159): alpha; lanes 32..63 (160..191): log_decay for chunked prefill.
-            g = v_f32_mov_dual_group_all_b(decay, 0xffffffff, 0, 0, 0, 1, MkWrA(0, 0, 3, 3), alpha);
+            const float64 g = v_f32_mov_dual_group_all_b(decay, 0xffffffff, 0, 0, 0, 1, MkWrA(0, 0, 3, 3), alpha);
             c[0] = ALPHA;
-        } else {
-            g = yage_gdp_sigmoid(logits);
-            c[0] = from;
+            v_f32_st_tnsr(c, gates, g);
         }
-        v_f32_st_tnsr(c, gates, g);
+    } else {
+        const int from = part == 2 ? 64 : 0;
+        for (int t = t0; t < t1; ++t) {
+            int5 c = {logit_col + from, t, b, 0, 0};
+            const float64 logits = yage_bf16_to_f32_linear(v_bf16_ld_tnsr_b(c, x)).v1;
+            const float64 g = yage_gdp_sigmoid(logits);
+            c[0] = from;
+            v_f32_st_tnsr(c, gates, g);
+        }
     }
 }
 
@@ -101,17 +105,23 @@ void main(tensor x, tensor weight, tensor slots, tensor state, tensor a_log, ten
     const int window = get_dim_size(x, 1);
     const int tiles = get_dim_size(out, 0) >> 7;
     const int kept = window - (snapshots < window ? snapshots : window);
+    // Spread the 3 gate members evenly across the channel index space so all 3 land on distinct TPCs instead of
+    // piling onto the last TPC (which otherwise serialized alpha + both betas on one core).
+    const int g_part1 = (tiles + 3) / 3;
+    const int g_part2 = (2 * (tiles + 3)) / 3;
 
     for (int b = start[2]; b < end[2]; ++b) {
         for (int u = start[1]; u < end[1]; ++u) {
             const int t0 = u * TILE;
             const int t1 = t0 + TILE < window ? t0 + TILE : window;
             for (int g = start[0]; g < end[0]; ++g) {
-                if (g >= tiles) {
-                    gates_of(x, a_log, dt_bias, gates, logit_col, g - tiles, t0, t1, b);
+                const int part = (g == 0) ? 0 : (g == g_part1) ? 1 : (g == g_part2) ? 2 : -1;
+                if (part >= 0) {
+                    gates_of(x, a_log, dt_bias, gates, logit_col, part, t0, t1, b);
                     continue;
                 }
-                const int c0 = g << 7;
+                const int tile = g - 1 - (g > g_part1) - (g > g_part2);
+                const int c0 = tile << 7;
                 int5 wc = {c0, 0, 0, 0, 0};
                 const bfloat128 w0 = v_bf16_ld_tnsr_b(wc, weight);
                 wc[1] = 1;

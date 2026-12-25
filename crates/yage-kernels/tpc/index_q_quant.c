@@ -3,11 +3,11 @@
 // Index space: [T].
 #include "fp8.h"
 
-void main(tensor qi, tensor w, tensor iq_f8, tensor w_eff, float c)
+void main(tensor qi, tensor w, tensor iq_f8, tensor w_eff, float c, int w_col)
 {
     const int5 start = get_index_space_offset();
     const int5 end = start + get_index_space_size();
-    const int heads = get_dim_size(w, 0);
+    const int heads = get_dim_size(w_eff, 0);
 
     for (int t = start[0]; t < end[0]; ++t) {
         for (int h = 0; h < heads; ++h) {
@@ -25,9 +25,10 @@ void main(tensor qi, tensor w, tensor iq_f8, tensor w_eff, float c)
             const int5 oc = {0, t * heads + h, 0, 0, 0};
             v_f8_st_tnsr_partial(oc, iq_f8, q8, 127, 0);
 
-            const int5 wc = {h, t, 0, 0, 0};
+            const int5 wc = {w_col + h, t, 0, 0, 0};
+            const int5 ec = {h, t, 0, 0, 0};
             const float wh = (float)s_bf16_ld_g((__global__ bf16*)gen_addr(wc, w));
-            v_f32_st_tnsr_partial(wc, w_eff, s.scale * (wh * c), 0, 0);
+            v_f32_st_tnsr_partial(ec, w_eff, s.scale * (wh * c), 0, 0);
         }
     }
 }

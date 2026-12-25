@@ -18,7 +18,7 @@ pub use attend::{
 pub use dsa::{
     DSA_PAGE_FIRST, DSA_REDUCE, DSA_REDUCE_BF, DSA_SCORE_FUSED, DSA_SCORES_FIRST_BF, DSA_SCORES_MERGE4_BF,
     DSA_SCORES_SQZ_BF, INDEX_GATHER_PAGE, INDEX_Q_QUANT, INDEX_STORE, dsa_select_fused, dsa_select_prefill,
-    index_q_quant, index_store, order_key, score_reference, select_reference,
+    index_q_quant, index_q_quant_slice, index_store, order_key, score_reference, select_reference,
 };
 pub use fp8::{
     FP8_LOAD, FP8_ROWS, FP8_STORE, Fp8Cache, cache_element_at, e4m3, e4m3_byte, e4m3_value, fp8_143,

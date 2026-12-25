@@ -40,15 +40,21 @@ void main(tensor streams,
     const int tiles = hidden >> 7;
     const float inv_hidden = 1.0f / (float)hidden;
 
+    const float64 cv = v_f32_ld_tnsr_b((int5){0, 0, 0, 0, 0}, coeffs);
+#define COEFF(I)                                                                                                       \
+    v_f32_mov_dual_group_all_b(                                                                                        \
+        v_f32_shuffle_b(cv, (uchar256)(unsigned char)(0x80 | (((I) & 8) << 2) | ((I) & 7)), 0, yage_undef_f32()),      \
+        0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), yage_undef_f32())
 #if WIDE_WRITE
-    const float write0 = yage_ld_f32(coeffs, 0), write1 = yage_ld_f32(coeffs, 1), write2 = yage_ld_f32(coeffs, 2);
-    const float keep0 = yage_ld_f32(coeffs, 3), keep1 = yage_ld_f32(coeffs, 4), keep2 = yage_ld_f32(coeffs, 5);
+    const float64 write0 = COEFF(0), write1 = COEFF(1), write2 = COEFF(2);
+    const float64 keep0 = COEFF(3), keep1 = COEFF(4), keep2 = COEFF(5);
 #endif
-    const float read0 = yage_ld_f32(coeffs, 6), read1 = yage_ld_f32(coeffs, 7), read2 = yage_ld_f32(coeffs, 8);
+    const float64 read0 = COEFF(6), read1 = COEFF(7), read2 = COEFF(8);
 #if WIDE_READS == 2
-    const float read2_0 = yage_ld_f32(coeffs, 9), read2_1 = yage_ld_f32(coeffs, 10), read2_2 = yage_ld_f32(coeffs, 11);
+    const float64 read2_0 = COEFF(9), read2_1 = COEFF(10), read2_2 = COEFF(11);
     bfloat128 mixed2[WIDE_MAX_TILES];
 #endif
+#undef COEFF
     bfloat128 mixed[WIDE_MAX_TILES];
 
     for (int t = start[0]; t < end[0]; ++t) {
@@ -67,32 +73,41 @@ void main(tensor streams,
             upd.v2 = upd.v2 + ex.v2;
 #endif
 #endif
+            // Load all 3 streams before any new_streams store so ST_TNSR never blocks subsequent stream loads.
+            bfloat128 xs0 = v_bf16_ld_tnsr_b((int5){c, 0, t, 0, 0}, streams);
+            bfloat128 xs1 = v_bf16_ld_tnsr_b((int5){c, 1, t, 0, 0}, streams);
+            bfloat128 xs2 = v_bf16_ld_tnsr_b((int5){c, 2, t, 0, 0}, streams);
+            float128 xf0 = v_convert_bf16_to_f32_all_b(xs0);
+            float128 xf1 = v_convert_bf16_to_f32_all_b(xs1);
+            float128 xf2 = v_convert_bf16_to_f32_all_b(xs2);
+#if WIDE_WRITE
+            float128 y0, y1, y2;
+            y0.v1 = v_f32_mac_b(upd.v1, write0, xf0.v1 * keep0);
+            y0.v2 = v_f32_mac_b(upd.v2, write0, xf0.v2 * keep0);
+            y1.v1 = v_f32_mac_b(upd.v1, write1, xf1.v1 * keep1);
+            y1.v2 = v_f32_mac_b(upd.v2, write1, xf1.v2 * keep1);
+            y2.v1 = v_f32_mac_b(upd.v1, write2, xf2.v1 * keep2);
+            y2.v2 = v_f32_mac_b(upd.v2, write2, xf2.v2 * keep2);
+            xs0 = v_convert_f32_to_bf16_all_b(y0);
+            xs1 = v_convert_f32_to_bf16_all_b(y1);
+            xs2 = v_convert_f32_to_bf16_all_b(y2);
+            v_bf16_st_tnsr((int5){c, 0, t, 0, 0}, new_streams, xs0);
+            v_bf16_st_tnsr((int5){c, 1, t, 0, 0}, new_streams, xs1);
+            v_bf16_st_tnsr((int5){c, 2, t, 0, 0}, new_streams, xs2);
+            xf0 = v_convert_bf16_to_f32_all_b(xs0);
+            xf1 = v_convert_bf16_to_f32_all_b(xs1);
+            xf2 = v_convert_bf16_to_f32_all_b(xs2);
+#endif
             float128 mix = {0};
+            mix = v_f32_madd_x2_b(xf0, read0, mix, read0);
+            mix = v_f32_madd_x2_b(xf1, read1, mix, read1);
+            mix = v_f32_madd_x2_b(xf2, read2, mix, read2);
 #if WIDE_READS == 2
             float128 mix2 = {0};
+            mix2 = v_f32_madd_x2_b(xf0, read2_0, mix2, read2_0);
+            mix2 = v_f32_madd_x2_b(xf1, read2_1, mix2, read2_1);
+            mix2 = v_f32_madd_x2_b(xf2, read2_2, mix2, read2_2);
 #endif
-#pragma unroll
-            for (int s = 0; s < 3; ++s) {
-                int5 sc = {c, s, t, 0, 0};
-                bfloat128 x = v_bf16_ld_tnsr_b(sc, streams);
-                float128 xf = v_convert_bf16_to_f32_all_b(x);
-#if WIDE_WRITE
-                const float w = s == 0 ? write0 : s == 1 ? write1 : write2;
-                const float k = s == 0 ? keep0 : s == 1 ? keep1 : keep2;
-                float128 y;
-                y.v1 = v_f32_mac_b(upd.v1, (float64)w, xf.v1 * k);
-                y.v2 = v_f32_mac_b(upd.v2, (float64)w, xf.v2 * k);
-                x = v_convert_f32_to_bf16_all_b(y);
-                v_bf16_st_tnsr(sc, new_streams, x);
-                xf = v_convert_bf16_to_f32_all_b(x);
-#endif
-                const float r = s == 0 ? read0 : s == 1 ? read1 : read2;
-                mix = v_f32_madd_x2_b(xf, (float64)r, mix, (float64)r);
-#if WIDE_READS == 2
-                const float r2 = s == 0 ? read2_0 : s == 1 ? read2_1 : read2_2;
-                mix2 = v_f32_madd_x2_b(xf, (float64)r2, mix2, (float64)r2);
-#endif
-            }
             const bfloat128 m = v_convert_f32_to_bf16_all_b(mix);
             mixed[v] = m;
             squares = v_bf16_mac_acc32_b(m, m, squares, (e_no_negation) << 1);

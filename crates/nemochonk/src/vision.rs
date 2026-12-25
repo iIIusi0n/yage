@@ -453,10 +453,15 @@ impl Vision {
         cos.resize(n * ANGLES, 0.0);
         sin.resize(n * ANGLES, 0.0);
         let valid = vec![count as i32; self.cfg.heads];
-        transfer.upload(stream, bytemuck::cast_slice(&rows), &self.scratch["patches"], 0)?;
-        transfer.upload(stream, bytemuck::cast_slice(&cos), &self.scratch["cos"], 0)?;
-        transfer.upload(stream, bytemuck::cast_slice(&sin), &self.scratch["sin"], 0)?;
-        transfer.upload(stream, bytemuck::cast_slice(&valid), &self.scratch["count"], 0)?;
+        transfer.upload_many(
+            stream,
+            &[
+                (bytemuck::cast_slice(&rows), &self.scratch["patches"], 0),
+                (bytemuck::cast_slice(&cos), &self.scratch["cos"], 0),
+                (bytemuck::cast_slice(&sin), &self.scratch["sin"], 0),
+                (bytemuck::cast_slice(&valid), &self.scratch["count"], 0),
+            ],
+        )?;
         let at = At { patches: n, layer: 0, tile: 0, flip: 0 };
         self.launch(stream, workspace, Part::Embed, at)?;
         Ok(Encoding { at, count, rows: pixels.rows() })

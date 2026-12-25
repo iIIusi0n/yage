@@ -209,44 +209,44 @@ static inline yage_tie_ctx yage_tie_init(void)
 static inline yage_tie_pair yage_tie_select_pair(uint64 ka, uint64 kb, yage_topk_meta meta, int64 ties_before,
                                                    yage_tie_ctx ctx)
 {
-    int64 ra = v_i32_sel_eq_u32_b(ka, meta.threshold, 1, 0);
-    int64 rb = v_i32_sel_eq_u32_b(kb, meta.threshold, 1, 0);
+    const bool64 eq_a = v_u32_cmp_eq_b(ka, meta.threshold);
+    const bool64 eq_b = v_u32_cmp_eq_b(kb, meta.threshold);
+    int64 ra = v_i32_mov_vb(1, 0, (int64)0, eq_a);
+    int64 rb = v_i32_mov_vb(1, 0, (int64)0, eq_b);
 
-    ra = v_i32_add_vb(ra, v_i32_shuffle_b(ra, ctx.up1, 0, ra), 0, ra, ctx.p_up1);
-    rb = v_i32_add_vb(rb, v_i32_shuffle_b(rb, ctx.up1, 0, rb), 0, rb, ctx.p_up1);
-    ra = v_i32_add_vb(ra, v_i32_shuffle_b(ra, ctx.up2, 0, ra), 0, ra, ctx.p_up2);
-    rb = v_i32_add_vb(rb, v_i32_shuffle_b(rb, ctx.up2, 0, rb), 0, rb, ctx.p_up2);
-    ra = v_i32_add_vb(ra, v_i32_shuffle_b(ra, ctx.up4, 0, ra), 0, ra, ctx.p_up4);
-    rb = v_i32_add_vb(rb, v_i32_shuffle_b(rb, ctx.up4, 0, rb), 0, rb, ctx.p_up4);
+    ra = v_i32_add_vb(ra, v_i32_shuffle_b(ra, ctx.up1, 0, yage_undef_i32()), 0, ra, ctx.p_up1);
+    rb = v_i32_add_vb(rb, v_i32_shuffle_b(rb, ctx.up1, 0, yage_undef_i32()), 0, rb, ctx.p_up1);
+    ra = v_i32_add_vb(ra, v_i32_shuffle_b(ra, ctx.up2, 0, yage_undef_i32()), 0, ra, ctx.p_up2);
+    rb = v_i32_add_vb(rb, v_i32_shuffle_b(rb, ctx.up2, 0, yage_undef_i32()), 0, rb, ctx.p_up2);
+    ra = v_i32_add_vb(ra, v_i32_shuffle_b(ra, ctx.up4, 0, yage_undef_i32()), 0, ra, ctx.p_up4);
+    rb = v_i32_add_vb(rb, v_i32_shuffle_b(rb, ctx.up4, 0, yage_undef_i32()), 0, rb, ctx.p_up4);
 
-    ra = v_i32_add_vb(ra, v_i32_shuffle_b(ra, (uchar256)(unsigned char)0x87, 0, ra), 0, ra, ctx.p_upper);
-    rb = v_i32_add_vb(rb, v_i32_shuffle_b(rb, (uchar256)(unsigned char)0x87, 0, rb), 0, rb, ctx.p_upper);
+    ra = v_i32_add_vb(ra, v_i32_shuffle_b(ra, (uchar256)(unsigned char)0x87, 0, yage_undef_i32()), 0, ra, ctx.p_upper);
+    rb = v_i32_add_vb(rb, v_i32_shuffle_b(rb, (uchar256)(unsigned char)0x87, 0, yage_undef_i32()), 0, rb, ctx.p_upper);
 
-    const int64 da = v_i32_shuffle_b(ra, (uchar256)(unsigned char)0xa7, 0, ra);
-    const int64 db = v_i32_shuffle_b(rb, (uchar256)(unsigned char)0xa7, 0, rb);
-    const int64 t1a = v_i32_mov_dual_group_all_b(da, 0xffffffff, 0, 0, 1, 2, MkWrA(3, 3, 3, 3), da);
-    const int64 t1b = v_i32_mov_dual_group_all_b(db, 0xffffffff, 0, 0, 1, 2, MkWrA(3, 3, 3, 3), db);
+    const int64 da = v_i32_shuffle_b(ra, (uchar256)(unsigned char)0xa7, 0, yage_undef_i32());
+    const int64 db = v_i32_shuffle_b(rb, (uchar256)(unsigned char)0xa7, 0, yage_undef_i32());
+    const int64 t1a = v_i32_mov_dual_group_all_b(da, 0xffffffff, 0, 0, 1, 2, MkWrA(3, 3, 3, 3), yage_undef_i32());
+    const int64 t1b = v_i32_mov_dual_group_all_b(db, 0xffffffff, 0, 0, 1, 2, MkWrA(3, 3, 3, 3), yage_undef_i32());
     const int64 sa = v_i32_add_vb(da, t1a, 0, da, ctx.p_dg123);
     const int64 sb = v_i32_add_vb(db, t1b, 0, db, ctx.p_dg123);
     ra = v_i32_add_vb(ra, t1a, 0, ra, ctx.p_dg123);
     rb = v_i32_add_vb(rb, t1b, 0, rb, ctx.p_dg123);
-    const int64 ca = v_i32_mov_dual_group_all_b(sa, 0xffffffff, 0, 0, 0, 1, MkWrA(3, 3, 3, 3), sa);
-    const int64 cb = v_i32_mov_dual_group_all_b(sb, 0xffffffff, 0, 0, 0, 1, MkWrA(3, 3, 3, 3), sb);
+    const int64 ca = v_i32_mov_dual_group_all_b(sa, 0xffffffff, 0, 0, 0, 1, MkWrA(3, 3, 3, 3), yage_undef_i32());
+    const int64 cb = v_i32_mov_dual_group_all_b(sb, 0xffffffff, 0, 0, 0, 1, MkWrA(3, 3, 3, 3), yage_undef_i32());
     ra = v_i32_add_vb(ra, ca, 0, ra, ctx.p_dg23);
     rb = v_i32_add_vb(rb, cb, 0, rb, ctx.p_dg23);
 
     const int64 sa_all = v_i32_add_vb(sa, ca, 0, sa, ctx.p_dg23);
     const int64 sb_all = v_i32_add_vb(sb, cb, 0, sb, ctx.p_dg23);
-    const int64 tot_a = v_i32_mov_dual_group_all_b(sa_all, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), sa_all);
-    const int64 tot_b = v_i32_mov_dual_group_all_b(sb_all, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), sb_all);
+    const int64 tot_a = v_i32_mov_dual_group_all_b(sa_all, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), yage_undef_i32());
+    const int64 tot_b = v_i32_mov_dual_group_all_b(sb_all, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), yage_undef_i32());
     const int64 after_a = ties_before + tot_a;
 
     const int64 ab_a = v_i32_sel_grt_u32_b(ka, meta.threshold, -1, 0);
     const int64 ab_b = v_i32_sel_grt_u32_b(kb, meta.threshold, -1, 0);
-    const int64 tm_a = v_i32_sel_eq_u32_b(ka, meta.threshold, -1, 0);
-    const int64 tm_b = v_i32_sel_eq_u32_b(kb, meta.threshold, -1, 0);
-    const int64 bits_a = ab_a | v_i32_sel_leq_i32_b(ties_before + ra, meta.quota, tm_a, 0);
-    const int64 bits_b = ab_b | v_i32_sel_leq_i32_b(after_a + rb, meta.quota, tm_b, 0);
+    const int64 bits_a = v_i32_sel_leq_i32_vb(ties_before + ra, meta.quota, -1, 0, 0, ab_a, eq_a);
+    const int64 bits_b = v_i32_sel_leq_i32_vb(after_a + rb, meta.quota, -1, 0, 0, ab_b, eq_b);
 
     yage_tie_pair out;
     out.mask_a = bits_a;
@@ -287,15 +287,15 @@ static inline yage_unint_ctx yage_unint_init(void)
 
 #define YAGE_UNINT_DG(raw, ctx, dg, dst)                                                                              \
     do {                                                                                                               \
-        const float64 t0_ =                                                                                            \
-            v_f32_mov_dual_group_all_b((raw).v1, 0xffffffff, (dg), (dg), (dg), (dg), MkWrA(3, 3, 3, 3), 0);            \
-        const float64 t1_ =                                                                                            \
-            v_f32_mov_dual_group_all_b((raw).v2, 0xffffffff, (dg), (dg), (dg), (dg), MkWrA(3, 3, 3, 3), 0);            \
-        const float64 t2_ =                                                                                            \
-            v_f32_mov_dual_group_all_b((raw).v3, 0xffffffff, (dg), (dg), (dg), (dg), MkWrA(3, 3, 3, 3), 0);            \
-        const float64 t3_ =                                                                                            \
-            v_f32_mov_dual_group_all_b((raw).v4, 0xffffffff, (dg), (dg), (dg), (dg), MkWrA(3, 3, 3, 3), 0);            \
-        float64 o_ = v_f32_shuffle_b(t0_, (ctx).mask, 0, t0_);                                                         \
+        const float64 t0_ = v_f32_mov_dual_group_all_b((raw).v1, 0xffffffff, (dg), (dg), (dg), (dg),                   \
+                                                       MkWrA(3, 3, 3, 3), yage_undef_f32());                           \
+        const float64 t1_ = v_f32_mov_dual_group_all_b((raw).v2, 0xffffffff, (dg), (dg), (dg), (dg),                   \
+                                                       MkWrA(3, 3, 3, 3), yage_undef_f32());                           \
+        const float64 t2_ = v_f32_mov_dual_group_all_b((raw).v3, 0xffffffff, (dg), (dg), (dg), (dg),                   \
+                                                       MkWrA(3, 3, 3, 3), yage_undef_f32());                           \
+        const float64 t3_ = v_f32_mov_dual_group_all_b((raw).v4, 0xffffffff, (dg), (dg), (dg), (dg),                   \
+                                                       MkWrA(3, 3, 3, 3), yage_undef_f32());                           \
+        float64 o_ = v_f32_shuffle_b(t0_, (ctx).mask, 0, yage_undef_f32());                                            \
         o_ = v_f32_shuffle_vb(t1_, (ctx).mask, 0, o_, (ctx).p1);                                                       \
         o_ = v_f32_shuffle_vb(t2_, (ctx).mask, 0, o_, (ctx).p2);                                                       \
         o_ = v_f32_shuffle_vb(t3_, (ctx).mask, 0, o_, (ctx).p3);                                                       \

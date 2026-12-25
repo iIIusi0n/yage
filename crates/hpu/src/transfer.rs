@@ -61,6 +61,38 @@ impl Transfer {
         Ok(())
     }
 
+    /// Copies multiple host slices to device buffers through the pinned staging buffer, synchronizing once per
+    /// staging-buffer full (once total when all parts fit in the staging buffer).
+    pub fn upload_many(&mut self, stream: &Stream, parts: &[(&[u8], &DeviceBuffer, u64)]) -> Result<()> {
+        let room = self.staging.size() as usize;
+        let mut used = 0usize;
+        for &(data, dst, offset) in parts {
+            check_range("device target", dst.size(), offset, data.len() as u64)?;
+            for (i, piece) in data.chunks(room).enumerate() {
+                let mut start = used.next_multiple_of(RING_ALIGN);
+                if start + piece.len() > room {
+                    stream.synchronize()?;
+                    self.ring_used = 0;
+                    start = 0;
+                }
+                self.staging.as_bytes_mut()[start..start + piece.len()].copy_from_slice(piece);
+                used = start + piece.len();
+                if let Err(e) =
+                    stream.upload(&self.staging, start as u64, dst, offset + (i * room) as u64, piece.len() as u64)
+                {
+                    stream.synchronize()?;
+                    self.ring_used = 0;
+                    return Err(e);
+                }
+            }
+        }
+        if used > 0 {
+            stream.synchronize()?;
+            self.ring_used = 0;
+        }
+        Ok(())
+    }
+
     /// A new device buffer holding `data`.
     pub fn to_device(&mut self, stream: &Stream, data: &[u8]) -> Result<DeviceBuffer> {
         let buffer = DeviceBuffer::new(&self.device, (data.len() as u64).max(1))?;

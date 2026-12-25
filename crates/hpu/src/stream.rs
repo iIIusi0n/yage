@@ -140,9 +140,30 @@ impl Event {
         Ok(Event { _device: device.clone(), handle })
     }
 
+    /// A synchronization-only event (no device timestamp collection).
+    pub fn new_sync(device: &Device) -> Result<Event> {
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: `handle` is a valid out-pointer.
+        check(unsafe { sys::synEventCreate(&mut handle, device.id(), 0) }, "synEventCreate")?;
+        Ok(Event { _device: device.clone(), handle })
+    }
+
     pub fn record(&self, stream: &Stream) -> Result<()> {
         // SAFETY: both handles are valid for the call.
         check(unsafe { sys::synEventRecord(self.handle, stream.handle) }, "synEventRecord")
+    }
+
+    /// Whether all work captured by this event has completed on the device.
+    pub fn is_complete(&self) -> Result<bool> {
+        // SAFETY: valid handle owned by `self`.
+        let status = unsafe { sys::synEventQuery(self.handle) };
+        if status == sys::synStatus::synSuccess {
+            Ok(true)
+        } else if status == sys::synStatus::synBusy {
+            Ok(false)
+        } else {
+            check(status, "synEventQuery").map(|()| false)
+        }
     }
 
     pub fn synchronize(&self) -> Result<()> {

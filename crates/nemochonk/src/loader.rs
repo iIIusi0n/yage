@@ -182,13 +182,11 @@ fn upload_sparse_mqa(
     let w = SparseMqaWeights::load(t)?;
     let p = format!("b{b}.smqa");
     resident.upload(transfer, stream, format!("{p}.wq"), &w.wq)?;
-    resident.upload(transfer, stream, format!("{p}.wkv"), &w.wkv)?;
+    resident.upload(transfer, stream, format!("{p}.wkv_idx"), &w.wkv_idx)?;
     resident.upload(transfer, stream, format!("{p}.wo"), &w.wo)?;
     resident.upload(transfer, stream, format!("{p}.q_norm.w"), &w.q_norm.0)?;
     resident.upload(transfer, stream, format!("{p}.q_norm.b"), &w.q_norm.1)?;
     resident.upload(transfer, stream, format!("{p}.wq_b"), &w.wq_b)?;
-    resident.upload(transfer, stream, format!("{p}.index_wk"), &w.index_wk)?;
-    resident.upload(transfer, stream, format!("{p}.index_weights"), &w.index_weights)?;
     resident.upload(transfer, stream, format!("{p}.k_norm.w"), &w.k_norm.0)?;
     resident.upload(transfer, stream, format!("{p}.k_norm.b"), &w.k_norm.1)?;
     Ok(())

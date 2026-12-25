@@ -24,29 +24,37 @@ static inline float128 summed(tensor a, tensor b, tensor c, int5 rc, int terms)
     return s;
 }
 
+#define MAX_TILES 32
+
+__local__ float128 cached[MAX_TILES];
+
 void main(tensor a, tensor b, tensor c, tensor w, tensor sum, tensor out, float eps, int terms)
 {
     const int5 start = get_index_space_offset();
     const int5 end = start + get_index_space_size();
     const int hidden = get_dim_size(a, 0);
+    const int tiles = hidden >> 7;
     const float inv_hidden = 1.0f / (float)hidden;
 
     for (int t = start[0]; t < end[0]; ++t) {
         float64 squares0 = 0.0f, squares1 = 0.0f;
-        for (int v = 0; v < hidden; v += 128) {
-            const int5 rc = {v, t, 0, 0, 0};
+        for (int v = 0; v < tiles; ++v) {
+            const int5 rc = {v << 7, t, 0, 0, 0};
             const float128 x = summed(a, b, c, rc, terms);
+            if (tiles <= MAX_TILES) {
+                cached[v] = x;
+            }
             v_bf16_st_tnsr(rc, sum, v_convert_f32_to_bf16_all_b(x));
             squares0 = v_f32_mac_b(x.v1, x.v1, squares0);
             squares1 = v_f32_mac_b(x.v2, x.v2, squares1);
         }
         const float64 variance = yage_div(yage_lane_sum(squares0 + squares1), (float)hidden, inv_hidden);
         const float64 rstd = yage_rsqrt(variance + eps);
-        for (int v = 0; v < hidden; v += 128) {
-            const int5 rc = {v, t, 0, 0, 0};
-            const int5 wc = {v, 0, 0, 0, 0};
+        for (int v = 0; v < tiles; ++v) {
+            const int5 rc = {v << 7, t, 0, 0, 0};
+            const int5 wc = {v << 7, 0, 0, 0, 0};
             const float128 g = load_row(w, wc);
-            float128 y = summed(a, b, c, rc, terms);
+            float128 y = tiles <= MAX_TILES ? cached[v] : summed(a, b, c, rc, terms);
             y.v1 = (y.v1 * rstd) * g.v1;
             y.v2 = (y.v2 * rstd) * g.v2;
             v_bf16_st_tnsr(rc, out, v_convert_f32_to_bf16_all_b(y));

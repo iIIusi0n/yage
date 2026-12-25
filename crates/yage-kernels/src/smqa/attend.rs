@@ -45,9 +45,15 @@ pub fn attend(
     sm_scale_log2: f32,
 ) -> hpu::Result<()> {
     let tokens = graph.spec(q).shape[0];
-    let name = format!("{}.partial", graph.spec(out).name);
+    let prefix = graph.spec(out).name.clone();
+    let [rows, groups] = graph.spec(kv.scales).shape[..] else {
+        return Err(hpu::Error::Invalid("attend: scales must be [L, 4]".into()));
+    };
+    let scales_bf16 = graph.internal(&format!("{prefix}.scales_bf16"), DType::BF16, &[rows, 2 * groups])?;
+    graph.reinterpret(kv.scales, scales_bf16)?;
+    let name = format!("{prefix}.partial");
     let partial = graph.internal(&name, DType::F32, &[tokens, HEADS as u64, SPLITS as u64, PARTIAL_ROW])?;
-    let inputs = [q, kv.values, kv.scales, list, count];
+    let inputs = [q, kv.values, scales_bf16, list, count];
     graph.node(ATTEND, &inputs, &[partial], bytemuck::bytes_of(&sm_scale_log2))?;
     graph.node(MERGE, &[partial], &[out], &[])
 }
@@ -241,14 +247,14 @@ fn attend_slice(q: &[bf16], kv: &[bf16], positions: &[i32], sm_scale_log2: f32, 
 
 fn instantiate_attend(node: &Node<'_>) -> Result<Instance, Refusal> {
     use api::TensorDataType as T;
-    node.expect(&[T::DATA_BF16, T::DATA_U8, T::DATA_F32, T::DATA_I32, T::DATA_I32], &[T::DATA_F32])?;
+    node.expect(&[T::DATA_BF16, T::DATA_U8, T::DATA_BF16, T::DATA_I32, T::DATA_I32], &[T::DATA_F32])?;
     let scale: f32 = node.params().ok_or_else(|| Refusal::params("expected sm_scale_log2"))?;
     let width = (HEADS * HEAD_DIM) as u64;
     let &[_, tokens] = node.inputs[0].sizes() else { return Err(Refusal::shape("q must be [T, 16 * 256]")) };
     expect("q", node.inputs[0].sizes(), &[width, tokens])?;
     let &[row, context] = node.inputs[1].sizes() else { return Err(Refusal::shape("kv must be [L, 512]")) };
     expect("kv", &[row], &[2 * HEAD_DIM as u64])?;
-    expect("kv_scales", node.inputs[2].sizes(), &[row / GROUP as u64, context])?;
+    expect("kv_scales", node.inputs[2].sizes(), &[2 * row / GROUP as u64, context])?;
     let &[top_k, _] = node.inputs[3].sizes() else { return Err(Refusal::shape("list must be [T, K]")) };
     expect("list", node.inputs[3].sizes(), &[top_k, tokens])?;
     expect("count", node.inputs[4].sizes(), &[tokens])?;
@@ -259,7 +265,7 @@ fn instantiate_attend(node: &Node<'_>) -> Result<Instance, Refusal> {
         inputs: vec![
             Access::Tiled(vec![DimMap::tile(1, HEAD_GROUP * HEAD_DIM as u64), DimMap::tile(0, 1)]),
             Access::Tiled(vec![DimMap::all(row), DimMap::all(context)]),
-            Access::Tiled(vec![DimMap::all(row / GROUP as u64), DimMap::all(context)]),
+            Access::Tiled(vec![DimMap::all(2 * row / GROUP as u64), DimMap::all(context)]),
             Access::Tiled(vec![DimMap::all(top_k), DimMap::tile(0, 1)]),
             Access::Tiled(vec![DimMap::tile(0, 1)]),
         ],

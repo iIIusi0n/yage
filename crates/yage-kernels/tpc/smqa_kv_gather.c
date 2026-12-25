@@ -21,12 +21,12 @@
         const int5 o0_ = {0, (K), tl, 0, 0};                                                                           \
         const int5 o1_ = {128, (K), tl, 0, 0};                                                                         \
         __global__ void* sp_ = gen_addr(sc_, scales);                                                                  \
-        const bfloat128_pair_t k_ = yage_e4m3_unpack(v_u8_ld_tnsr_b(kc_, values));                                    \
+        const bfloat128_pair_t k_ = yage_e4m3_unpack(v_u8_ld_tnsr_b(kc_, values, SW_L0CS));                           \
         const bfloat128 s0_ = NEXT_SCALE(sp_);                                                                         \
         const bfloat128 s1_ = NEXT_SCALE(sp_);                                                                         \
         v_bf16_st_tnsr(o0_, k, k_.v1 * s0_);                                                                           \
         v_bf16_st_tnsr(o1_, k, k_.v2 * s1_);                                                                           \
-        const bfloat128_pair_t v_ = yage_e4m3_unpack(v_u8_ld_tnsr_b(vc_, values));                                    \
+        const bfloat128_pair_t v_ = yage_e4m3_unpack(v_u8_ld_tnsr_b(vc_, values, SW_L0CS));                           \
         const bfloat128 s2_ = NEXT_SCALE(sp_);                                                                         \
         const bfloat128 s3_ = NEXT_SCALE(sp_);                                                                         \
         v_bf16_st_tnsr(o0_, v, v_.v1 * s2_);                                                                           \

@@ -68,7 +68,7 @@ typedef struct {
 static inline yage_scale256 yage_mxfp4_scales(tensor scales, int c0, int block, int e)
 {
     const int5 sc = {c0, block, e, 0, 0};
-    const uchar256 sb = v_u8_ld_tnsr_b(sc, scales);
+    const uchar256 sb = v_u8_ld_tnsr_b(sc, scales, SW_L0CS);
     const ushort128 su = *((ushort128*)&sb);
     const ushort128 se = ((su & (unsigned short)0x00ff) + (unsigned short)6) << 7;
     const ushort128 so = ((su >> 8) + (unsigned short)6) << 7;
@@ -107,7 +107,7 @@ static inline yage_acc256 yage_mxfp4_scaled(yage_scale256 s, yage_acc256 acc, ya
         const bfloat128 xo = YAGE_MXFP4_INPUT(xp);                                                                    \
         int5 wr = wc;                                                                                                  \
         wr[1] += p;                                                                                                    \
-        part = yage_mxfp4_pair(w, wr, xe, xo, part);                                                               \
+        part = yage_mxfp4_pair(w, wr, xe, xo, part);                                                                   \
     }
 
 // 256 columns: W[c0 .. c0 + 256, k0 .. k0 + count] · x[k0 .. k0 + count], k0 and count multiples of 32. One loop

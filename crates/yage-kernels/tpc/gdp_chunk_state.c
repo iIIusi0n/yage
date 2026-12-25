@@ -24,7 +24,7 @@ static inline bfloat128 paired_bf16(float64 x)
     return v_convert_f32_to_bf16_all_b(pair);
 }
 
-// Eight MACs of the data vector D with the next eight coefficient pairs at P, into accumulators a0..a7.
+// Eight MACs of the data vector D with the next eight coefficient pairs at P, advancing P by 32 bytes.
 #define MAC8(D, P)                                                                                                     \
     do {                                                                                                               \
         const bfloat128 c0_ = as_bfloat128(v_f32_ld_g_inc_b(&(P)));                                                    \
@@ -100,11 +100,11 @@ void main(tensor kn32, tensor u, tensor wt32, tensor gamma, tensor decay, tensor
             }
 
             // Phase 1: v_new = u - w @ Sb^T and vd, 16 rows per pass over the 128 state rows.
+            // Hoist the base coordinate outside the k loop so only dim 1 increments (no per-row set_indx).
             for (int b = 0; b < 4; ++b) {
                 float128 a0 = {0}, a1 = {0}, a2 = {0}, a3 = {0}, a4 = {0}, a5 = {0}, a6 = {0}, a7 = {0};
-                // Each iteration starts from an address and a converted row prepared by the one before it.
-                const int5 wc_first = {8 * b, 0, c, h, 0};
-                __global__ void* p_next = gen_addr(wc_first, wt32);
+                int5 wc = {8 * b, 0, c, h, 0};
+                __global__ void* p_next = gen_addr(wc, wt32);
                 bfloat128 d_next = paired_bf16(cols[0]);
                 for (int k = 0; k < DK; k += 8) {
                     __global__ void* p_row = p_next;
@@ -112,13 +112,13 @@ void main(tensor kn32, tensor u, tensor wt32, tensor gamma, tensor decay, tensor
                     MAC8(d_row, p_row);
                     #pragma unroll
                     for (int i = 1; i < 8; ++i) {
-                        const int5 wc = {8 * b, k + i, c, h, 0};
+                        wc[1] = k + i;
                         __global__ void* p = gen_addr(wc, wt32);
                         const bfloat128 d = paired_bf16(cols[k + i]);
                         MAC8(d, p);
                     }
-                    const int5 wc_next = {8 * b, (k + 8) & (DK - 1), c, h, 0};
-                    p_next = gen_addr(wc_next, wt32);
+                    wc[1] = (k + 8) & (DK - 1);
+                    p_next = gen_addr(wc, wt32);
                     d_next = paired_bf16(cols[(k + 8) & (DK - 1)]);
                 }
                 const int5 dc = {16 * b, c, h, 0, 0};
@@ -136,19 +136,19 @@ void main(tensor kn32, tensor u, tensor wt32, tensor gamma, tensor decay, tensor
             // Phase 2: S = S * exp(g_last) + K^T @ vd, 16 state rows per pass over the 64 steps.
             for (int b = 0; b < 8; ++b) {
                 float128 a0 = {0}, a1 = {0}, a2 = {0}, a3 = {0}, a4 = {0}, a5 = {0}, a6 = {0}, a7 = {0};
-                const int5 kc_first = {8 * b, 0, c, h, 0};
-                __global__ void* p_next = gen_addr(kc_first, kn32);
+                int5 kc = {8 * b, 0, c, h, 0};
+                __global__ void* p_next = gen_addr(kc, kn32);
                 for (int r = 0; r < 64; r += 8) {
                     __global__ void* p_row = p_next;
                     MAC8(vd[r], p_row);
                     #pragma unroll
                     for (int i = 1; i < 8; ++i) {
-                        const int5 kc = {8 * b, r + i, c, h, 0};
+                        kc[1] = r + i;
                         __global__ void* p = gen_addr(kc, kn32);
                         MAC8(vd[r + i], p);
                     }
-                    const int5 kc_next = {8 * b, (r + 8) & 63, c, h, 0};
-                    p_next = gen_addr(kc_next, kn32);
+                    kc[1] = (r + 8) & 63;
+                    p_next = gen_addr(kc, kn32);
                 }
                 UPDATE_ROWS(a0, 16 * b);
                 UPDATE_ROWS(a1, 16 * b + 2);

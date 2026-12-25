@@ -17,7 +17,14 @@ pub fn argmax(graph: &mut Graph, logits: TensorId, ids: TensorId) -> hpu::Result
         return Err(hpu::Error::Invalid("argmax expects a matrix".into()));
     };
     let prefix = graph.spec(ids).name.clone();
-    let parts = crate::glue::TPCS.div_ceil(rows).min(vocab / 64);
+    // Pick parts so `parts * rows` is an exact multiple of 24 TPCs (avoids 2-wave imbalance at B = 16, 32).
+    let gcd = |mut a: u64, mut b: u64| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    let parts = (crate::glue::TPCS / gcd(rows, crate::glue::TPCS)).min(vocab / 64);
     let shape = [rows, parts, 64];
     let values = graph.internal(&format!("{prefix}.maxima"), DType::F32, &shape)?;
     let indices = graph.internal(&format!("{prefix}.indices"), DType::I32, &shape)?;

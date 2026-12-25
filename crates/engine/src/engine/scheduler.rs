@@ -231,21 +231,30 @@ impl Scheduler {
     fn decode_step(&mut self, model: &mut Model) -> Result<()> {
         let batch: Vec<Entry> =
             self.running.iter().map(|r| Entry { seq: r.seq, token: r.token, position: r.position }).collect();
-        let greedy = model.decode(&batch)?;
-        // The sampled requests' rows come in one transfer.
-        let sampled: Vec<bool> = self.running.iter().zip(&greedy).map(|(r, &id)| !r.out.takes(id)).collect();
-        let rows = match (sampled.iter().position(|&s| s), sampled.iter().rposition(|&s| s)) {
-            (Some(first), Some(last)) => first..last + 1,
-            _ => 0..0,
+        let sampled: Vec<usize> = self
+            .running
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| (!r.out.sampler.plain_greedy()).then_some(i))
+            .collect();
+        let need_greedy = sampled.len() < self.running.len();
+        let (greedy, mut logits) = if sampled.is_empty() {
+            (model.decode(&batch)?, Vec::new())
+        } else {
+            model.decode_with_logits(&batch, &sampled, need_greedy)?
         };
-        let mut logits = model.logits_rows(rows.clone())?;
-        let vocab = logits.len() / rows.len().max(1);
+        let vocab = model.config().vocab;
+        let mut sampled_pos = 0usize;
         for (i, r) in self.running.iter_mut().enumerate() {
-            let next = if !sampled[i] {
+            let next = if sampled.get(sampled_pos) == Some(&i) {
+                let row = &mut logits[sampled_pos * vocab..][..vocab];
+                sampled_pos += 1;
+                r.out.sampler.sample(row, r.out.allowed())
+            } else if r.out.takes(greedy[i]) {
                 greedy[i]
             } else {
-                let row = &mut logits[(i - rows.start) * vocab..][..vocab];
-                r.out.sampler.sample(row, r.out.allowed())
+                let mut row = model.logits(i)?;
+                r.out.sampler.sample(&mut row, r.out.allowed())
             };
             r.advance(next, 1);
             if r.finished.is_some() && r.keeps(&self.cache) {
@@ -278,10 +287,23 @@ impl Scheduler {
         if !model.has_drafts(r.seq) {
             model.draft(r.seq, r.token)?;
         }
-        let (drafts, greedy) = model.verify(r.seq, r.token, r.position)?;
+        let vocab = model.config().vocab;
+        let (drafts, greedy, mut logits) = if r.out.sampler.plain_greedy() {
+            let (drafts, greedy) = model.verify(r.seq, r.token, r.position)?;
+            (drafts, greedy, Vec::new())
+        } else {
+            let (drafts, logits) = model.verify_sampled(r.seq, r.token, r.position)?;
+            (drafts, Vec::new(), logits)
+        };
         let mut accepted = 0;
         let next = loop {
-            let chosen = if r.out.takes(greedy[accepted]) {
+            let chosen = if !logits.is_empty() {
+                let row = &mut logits[accepted * vocab..][..vocab];
+                match drafts.get(accepted) {
+                    Some(&draft) => r.out.sampler.verify(row, draft, r.out.allowed()),
+                    None => Some(r.out.sampler.sample(row, r.out.allowed())),
+                }
+            } else if r.out.takes(greedy[accepted]) {
                 (greedy[accepted] != drafts.get(accepted).copied().unwrap_or(u32::MAX)).then_some(greedy[accepted])
             } else {
                 let mut row = model.logits(accepted)?;

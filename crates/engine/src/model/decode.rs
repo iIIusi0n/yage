@@ -3,6 +3,7 @@
 use nemochonk::forward::VERIFY_ID_STRIDE;
 
 use super::recipes::batch_sizes;
+use super::state::staging;
 use super::{Entry, Kind, MTP_OUT_B, Model, Pending};
 use crate::{Error, Result};
 
@@ -10,6 +11,46 @@ impl Model {
     /// One step of one token for each entry's sequence (each at most once), padded to a power of two. Returns the
     /// target's greedy token after each entry. Follow it with [`Model::follow`], or [`Model::draft`] for one alone.
     pub fn decode(&mut self, batch: &[Entry]) -> Result<Vec<u32>> {
+        let size = self.launch_decode(batch)?;
+        let mut greedy = self.download_ids("final.ids", size)?;
+        greedy.truncate(batch.len());
+        Ok(greedy)
+    }
+
+    /// As [`Model::decode`], downloading only the requested `sampled` logits rows (and `final.ids` when `need_greedy`)
+    /// in a single stream synchronization.
+    pub(crate) fn decode_with_logits(
+        &mut self,
+        batch: &[Entry],
+        sampled: &[usize],
+        need_greedy: bool,
+    ) -> Result<(Vec<u32>, Vec<f32>)> {
+        let _size = self.launch_decode(batch)?;
+        let vocab = self.cfg.vocab;
+        let row_bytes = (vocab * 4) as u64;
+        if !need_greedy && sampled.len() == batch.len() {
+            let mut logits = vec![0f32; vocab * sampled.len()];
+            self.transfer.download(&self.stream, &self.scratch["final.logits"], 0, bytemuck::cast_slice_mut(&mut logits))?;
+            return Ok((Vec::new(), logits));
+        }
+        let ids_words = if need_greedy { batch.len() } else { 0 };
+        let ids_bytes = (4 * ids_words) as u64;
+        let mut parts = Vec::with_capacity(usize::from(need_greedy) + sampled.len());
+        if need_greedy {
+            parts.push((&self.scratch["final.ids"], 0u64, ids_bytes));
+        }
+        let logits_buf = &self.scratch["final.logits"];
+        for &row in sampled {
+            parts.push((logits_buf, row as u64 * row_bytes, row_bytes));
+        }
+        let mut raw = vec![0u32; ids_words + sampled.len() * vocab];
+        staging(&mut self.staging, &self.device)?.download(&self.stream, &parts, bytemuck::cast_slice_mut(&mut raw))?;
+        let logits = bytemuck::cast_slice::<u32, f32>(&raw[ids_words..]).to_vec();
+        raw.truncate(ids_words);
+        Ok((raw, logits))
+    }
+
+    fn launch_decode(&mut self, batch: &[Entry]) -> Result<usize> {
         if batch.is_empty() || batch.len() > self.sequences() {
             return Err(Error::Request(format!("a decode step of {} sequences", batch.len())));
         }
@@ -38,9 +79,7 @@ impl Model {
             self.sequences[e.seq].pending = Some(Pending { position: e.position, next: Vec::new(), row: i });
         }
         self.decoded = entries;
-        let mut greedy = self.download_ids("final.ids", size)?;
-        greedy.truncate(batch.len());
-        Ok(greedy)
+        Ok(size)
     }
 
     /// Brings the MTP layer's caches up to date after [`Model::decode`] with `next[i]`, the token chosen after entry
@@ -102,17 +141,7 @@ impl Model {
     /// One speculative step of sequence `seq` at `position` (after [`Model::draft`]): the target on `token` and the
     /// drafts. Returns the drafts and the target's greedy token after each of the `depth + 1` tokens.
     pub fn verify(&mut self, seq: usize, token: u32, position: usize) -> Result<(Vec<u32>, Vec<u32>)> {
-        let tokens = self.draft_depth() + 1;
-        self.fit(seq, tokens, position)?;
-        if self.drafted != Some(seq) {
-            return Err(Error::Request(format!("verify: no drafts for sequence {seq}")));
-        }
-        let entries = [Entry { seq, token, position }];
-        let key = (Kind::Verify, self.shape(&entries, tokens));
-        self.recipe(key)?;
-        self.queue_target(&entries, &[token], "verify.ids", key.1)?;
-        self.launch(key, &[])?;
-        self.sequences[seq].state = tokens - 1;
+        let tokens = self.launch_verify(seq, token, position)?;
         let mut greedy = vec![0u32; tokens];
         let mut ids = vec![0u32; tokens * VERIFY_ID_STRIDE];
         self.transfer.download_pair(
@@ -124,6 +153,38 @@ impl Model {
         )?;
         let drafts = ids.into_iter().step_by(VERIFY_ID_STRIDE).skip(1).collect();
         Ok((drafts, greedy))
+    }
+
+    /// As [`Model::verify`] for sampled decoding: downloads `verify.ids` and all `depth + 1` logits rows in one
+    /// stream synchronization.
+    pub(crate) fn verify_sampled(&mut self, seq: usize, token: u32, position: usize) -> Result<(Vec<u32>, Vec<f32>)> {
+        let tokens = self.launch_verify(seq, token, position)?;
+        let mut ids = vec![0u32; tokens * VERIFY_ID_STRIDE];
+        let mut logits = vec![0f32; tokens * self.cfg.vocab];
+        self.transfer.download_pair(
+            &self.stream,
+            &self.scratch["verify.ids"],
+            bytemuck::cast_slice_mut(&mut ids),
+            &self.scratch["final.logits"],
+            bytemuck::cast_slice_mut(&mut logits),
+        )?;
+        let drafts = ids.into_iter().step_by(VERIFY_ID_STRIDE).skip(1).collect();
+        Ok((drafts, logits))
+    }
+
+    fn launch_verify(&mut self, seq: usize, token: u32, position: usize) -> Result<usize> {
+        let tokens = self.draft_depth() + 1;
+        self.fit(seq, tokens, position)?;
+        if self.drafted != Some(seq) {
+            return Err(Error::Request(format!("verify: no drafts for sequence {seq}")));
+        }
+        let entries = [Entry { seq, token, position }];
+        let key = (Kind::Verify, self.shape(&entries, tokens));
+        self.recipe(key)?;
+        self.queue_target(&entries, &[token], "verify.ids", key.1)?;
+        self.launch(key, &[])?;
+        self.sequences[seq].state = tokens - 1;
+        Ok(tokens)
     }
 
     /// Ends a [`Model::verify`] step at `position` that kept `drafts[..accepted]`, then drafts after `next`, the token
@@ -165,11 +226,20 @@ impl Model {
         let rows = tokens.len();
         self.fit(seq, rows, position)?;
         if rows > 1 || !with_head {
+            // When drafting after a verify step (rows <= depth + 1), pass 0 already stores the last row (`next`)
+            // into the MTP caches, so only catch up the earlier accepted rows (1..=depth, all in serving_keys).
+            // After a prompt chunk (rows in CHUNKS), keep `rows` so we reuse the chunk's warmed-up follow recipe.
+            let follow_rows = if with_head && rows <= self.depth + 1 { rows - 1 } else { rows };
             let entries = [Entry { seq, token: 0, position }];
-            let key = (Kind::Mtp { draft: false }, self.shape(&entries, rows));
+            let key = (Kind::Mtp { draft: false }, self.shape(&entries, follow_rows));
             self.recipe(key)?;
             self.queue_seqs("mtp.seqs", &entries, key.1)?;
-            self.transfer.upload_queued(&self.stream, bytemuck::cast_slice(&tokens), &self.scratch["mtp.ids"], 0)?;
+            self.transfer.upload_queued(
+                &self.stream,
+                bytemuck::cast_slice(&tokens[..follow_rows]),
+                &self.scratch["mtp.ids"],
+                0,
+            )?;
             self.launch(key, &[("mtp.hidden", "final.hidden", row as u64 * row_bytes)])?;
         }
         if !with_head {

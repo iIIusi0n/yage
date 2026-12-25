@@ -39,7 +39,7 @@ fn row_ranges<'r>(
     caches.map(|(buffer, each)| (buffer, first * each, rows.len() as u64 * each)).collect()
 }
 
-fn staging<'s>(slot: &'s mut Option<Staging>, device: &Device) -> Result<&'s mut Staging> {
+pub(super) fn staging<'s>(slot: &'s mut Option<Staging>, device: &Device) -> Result<&'s mut Staging> {
     if slot.is_none() {
         *slot = Some(Staging::new(device)?);
     }
@@ -95,7 +95,7 @@ impl Model {
             return Err(Error::Request(format!("resume: sequence {seq} cannot take a snapshot at {position}")));
         }
         let mut state = snapshot.state.as_slice();
-        let parts: Vec<_> = parts
+        let mut parts: Vec<_> = parts
             .into_iter()
             .map(|(buffer, offset, bytes)| {
                 let (part, rest) = state.split_at(bytes as usize);
@@ -103,6 +103,11 @@ impl Model {
                 (part, buffer, offset)
             })
             .collect();
+        let hidden_ok =
+            snapshot.hidden.len() == 2 * self.cfg.dim && self.scratch.contains_key("final.hidden");
+        if hidden_ok {
+            parts.push((&snapshot.hidden, &self.scratch["final.hidden"], 0));
+        }
         staging(&mut self.staging, &self.device)?.upload(&self.stream, &parts)?;
         // The hidden row replaces the last target step's.
         for s in &mut self.sequences {
@@ -110,8 +115,7 @@ impl Model {
         }
         self.drafted = None;
         self.sequences[seq].state = 0;
-        if let Some(hidden) = self.scratch.get("final.hidden").filter(|_| snapshot.hidden.len() == 2 * self.cfg.dim) {
-            self.transfer.upload(&self.stream, &snapshot.hidden, hidden, 0)?;
+        if hidden_ok {
             self.sequences[seq].pending = Some(Pending { position: position - 1, next: Vec::new(), row: 0 });
         }
         Ok(())
@@ -133,6 +137,51 @@ impl Model {
         self.check_rows(page, &rows, out.len())?;
         let parts = row_ranges(&self.rows, &self.resident, page, rows);
         Ok(staging(&mut self.staging, &self.device)?.download(&self.stream, &parts, out)?)
+    }
+
+    /// Starts downloading cache rows `rows` of `page` asynchronously on the dedicated eviction stream, ordered after
+    /// prior compute-stream writes via an event so decode continues without stalling. Returns `Ok(false)` when the
+    /// block does not fit in one staging buffer (caller should fall back to [`Model::download_page`]).
+    pub(crate) fn start_download_page(&mut self, page: usize, rows: Range<usize>) -> Result<bool> {
+        debug_assert!(self.evict_inflight.is_none());
+        let rows = rows.start..rows.end.next_multiple_of(CACHE_TILE);
+        let bytes = rows.len() * self.row_bytes();
+        self.check_rows(page, &rows, bytes)?;
+        let parts = row_ranges(&self.rows, &self.resident, page, rows);
+        let evict_staging = staging(&mut self.evict_staging, &self.device)?;
+        self.evict_ready.record(&self.stream)?;
+        self.evict_stream.wait(&self.evict_ready)?;
+        let Some(queued) = evict_staging.queue_download(&self.evict_stream, &parts)? else {
+            return Ok(false);
+        };
+        if let Err(e) = self.evict_done.record(&self.evict_stream) {
+            let _ = self.evict_stream.synchronize();
+            return Err(e.into());
+        }
+        self.evict_inflight = Some(queued);
+        Ok(true)
+    }
+
+    /// Whether the in-flight async page download on the eviction stream has finished on the device.
+    pub(crate) fn poll_download_page(&self) -> Result<bool> {
+        Ok(self.evict_done.is_complete()?)
+    }
+
+    /// Waits for the in-flight async page download and copies its bytes into `out`.
+    pub(crate) fn finish_download_page(&mut self, out: &mut [u8]) -> Result<()> {
+        let queued = self.evict_inflight.take().expect("no async page download in flight");
+        self.evict_done.synchronize()?;
+        let evict_staging = self.evict_staging.as_ref().expect("evict staging exists");
+        evict_staging.copy_out(&queued, out);
+        Ok(())
+    }
+
+    /// Waits for any in-flight async page download and discards its staging state before releasing the page.
+    pub(crate) fn cancel_download_page(&mut self) -> Result<()> {
+        if self.evict_inflight.take().is_some() {
+            self.evict_done.synchronize()?;
+        }
+        Ok(())
     }
 
     /// Writes the first `count` rows of `data`, as [`Model::download_rows`] gave it, to positions `first..` of

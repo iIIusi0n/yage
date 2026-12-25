@@ -3,7 +3,7 @@
 use std::collections::{HashMap, hash_map};
 use std::time::Instant;
 
-use hpu::{Binding, DeviceBuffer, Graph, Recipe};
+use hpu::{Binding, DeviceBuffer, Graph, PreparedLaunch, Recipe};
 use nemochonk::{Forward, Logits, StepShape, Taps, Vision};
 
 use super::{CHUNKS, CONTEXTS, Entry, Key, Kind, Model, PREFILL_CONTEXTS, Rebound};
@@ -79,6 +79,7 @@ pub struct Preparing {
 pub(super) struct Invocation {
     program: [u8; 32],
     names: Vec<String>,
+    prepared: Option<PreparedLaunch>,
 }
 
 impl Model {
@@ -123,7 +124,7 @@ impl Model {
     /// The recipe for a step shape, prepared during warm-up; scratch and workspace grow to fit it.
     pub(super) fn recipe(&mut self, key: Key) -> Result<()> {
         if self.prefills.contains_key(&key) {
-            return Ok(());
+            return self.prepare_prefill_bindings(key);
         }
         if !self.recipes.contains_key(&key) {
             if self.serving {
@@ -193,11 +194,29 @@ impl Model {
                 let bytes = tensors.entry(binding.clone()).or_default();
                 *bytes = (*bytes).max(spec.bytes());
             }
-            plan.push(Invocation { program, names: section.bindings });
+            plan.push(Invocation { program, names: section.bindings, prepared: None });
         }
         self.ensure_scratch(tensors)?;
         self.grow_workspace(workspace, name)?;
         self.prefills.insert(key, plan);
+        self.prepare_prefill_bindings(key)
+    }
+
+    fn prepare_prefill_bindings(&mut self, key: Key) -> Result<()> {
+        let Some(plan) = self.prefills.get_mut(&key) else {
+            return Ok(());
+        };
+        for call in plan {
+            if call.prepared.is_some() {
+                continue;
+            }
+            let buffers: Vec<_> = call
+                .names
+                .iter()
+                .map(|n| Binding::from(self.resident.get(n).unwrap_or_else(|| &self.scratch[n])))
+                .collect();
+            call.prepared = Some(self.sections[&call.program].prepare_launch(&buffers)?);
+        }
         Ok(())
     }
 
@@ -212,6 +231,11 @@ impl Model {
                     self.stream.synchronize()?;
                     for old in self.recipes.values_mut() {
                         old.clear_bindings();
+                    }
+                    for plan in self.prefills.values_mut() {
+                        for call in plan {
+                            call.prepared = None;
+                        }
                     }
                 }
                 self.scratch.insert(name, DeviceBuffer::new(&self.device, bytes)?);
@@ -241,18 +265,16 @@ impl Model {
     pub(super) fn launch(&self, key: Key, rebound: &Rebound<'_>) -> Result<()> {
         if let Some(plan) = self.prefills.get(&key) {
             for call in plan {
-                let buffers: Vec<_> = call
-                    .names
-                    .iter()
-                    .map(|n| {
-                        if let Some(&(_, buffer, offset)) = rebound.iter().find(|&&(tensor, _, _)| tensor == n) {
-                            Binding::new(&self.scratch[buffer], offset)
-                        } else {
-                            Binding::from(self.resident.get(n).unwrap_or_else(|| &self.scratch[n]))
-                        }
-                    })
-                    .collect();
-                self.sections[&call.program].launch(&self.stream, self.workspace.as_ref(), &buffers)?;
+                let recipe = &self.sections[&call.program];
+                let prepared = call.prepared.as_ref().expect("prefill section was prepared");
+                let overrides = rebound.iter().flat_map(|&(tensor, buffer, offset)| {
+                    call.names
+                        .iter()
+                        .enumerate()
+                        .filter(move |(_, n)| n.as_str() == tensor)
+                        .map(move |(i, _)| (i, Binding::new(&self.scratch[buffer], offset)))
+                });
+                recipe.launch_with(&self.stream, self.workspace.as_ref(), prepared, overrides)?;
             }
             return Ok(());
         }

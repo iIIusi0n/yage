@@ -1,7 +1,8 @@
-// DSA 4-head ReLU + weighted sum + scale: BF16 dots -> 16-bit order keys in BF16 storage. Tiled on N (by 512) and on
-// M (by 4) directly over the GEMM output (no reshape), so Synapse pipelines GEMM -> this kernel through SRAM.
+// DSA 4-head ReLU + weighted sum + scale: BF16 dots -> raw BF16 scores (order-key conversion deferred to
+// dsa_scores_first_bf / dsa_scores_sqz_bf, cutting 27% of bundles here). Tiled on N (by 512) and M (by 4)
+// directly over the GEMM output (no reshape), so Synapse pipelines GEMM -> this kernel through SRAM.
 // Tensors (TPC order): dots_bf bf16 [L_page, Tc*4]; ik_scales_bf bf16 [L_page]; w_eff f32 [4, Tc];
-// scores_ok bf16 [L_page, Tc] (raw 16-bit order keys). Index space: [L_page/512, Tc].
+// scores_bf bf16 [L_page, Tc]. Index space: [L_page/512, Tc].
 #include "dsa_vlm.h"
 
 __local__ bfloat128 sc_bf_vlm[128];
@@ -12,12 +13,6 @@ static inline bfloat128 splat_f32_bf16(float w)
     pair.v1 = (float64)w;
     pair.v2 = (float64)w;
     return v_convert_f32_to_bf16_all_b(pair);
-}
-
-static inline bfloat128 ok_bf(bfloat128 x)
-{
-    const ushort128 k = yage_order_key_bf16(x);
-    return *((bfloat128*)&k);
 }
 
 void main(tensor dots_bf, tensor ik_scales_bf, tensor w_eff, tensor scores_ok)
@@ -83,10 +78,10 @@ void main(tensor dots_bf, tensor ik_scales_bf, tensor w_eff, tensor scores_ok)
             r3 = v_bf16_mac_acc32_b(h33, wb3, r3, (e_no_negation) << 1);
 
             // The key scale is a power of two, so the BF16 multiply after the rounding is exact.
-            const bfloat128 o0 = ok_bf(v_bf16_mul_b(v_convert_f32_to_bf16_all_b(r0), sc_bf_vlm[v0 + 0]));
-            const bfloat128 o1 = ok_bf(v_bf16_mul_b(v_convert_f32_to_bf16_all_b(r1), sc_bf_vlm[v0 + 1]));
-            const bfloat128 o2 = ok_bf(v_bf16_mul_b(v_convert_f32_to_bf16_all_b(r2), sc_bf_vlm[v0 + 2]));
-            const bfloat128 o3 = ok_bf(v_bf16_mul_b(v_convert_f32_to_bf16_all_b(r3), sc_bf_vlm[v0 + 3]));
+            const bfloat128 o0 = v_bf16_mul_b(v_convert_f32_to_bf16_all_b(r0), sc_bf_vlm[v0 + 0]);
+            const bfloat128 o1 = v_bf16_mul_b(v_convert_f32_to_bf16_all_b(r1), sc_bf_vlm[v0 + 1]);
+            const bfloat128 o2 = v_bf16_mul_b(v_convert_f32_to_bf16_all_b(r2), sc_bf_vlm[v0 + 2]);
+            const bfloat128 o3 = v_bf16_mul_b(v_convert_f32_to_bf16_all_b(r3), sc_bf_vlm[v0 + 3]);
 
             v_bf16_st_tnsr((int5){base + 0, t, 0, 0, 0}, scores_ok, o0);
             v_bf16_st_tnsr((int5){base + 128, t, 0, 0, 0}, scores_ok, o1);

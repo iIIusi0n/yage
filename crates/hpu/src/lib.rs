@@ -18,6 +18,6 @@ pub use dtype::DType;
 pub use error::{Error, Result};
 pub use graph::{Graph, Section, TensorId, TensorSpec};
 pub use memory::{DeviceBuffer, HostBuffer};
-pub use recipe::{Binding, Recipe};
+pub use recipe::{Binding, PreparedLaunch, Recipe};
 pub use stream::{Event, Stream};
 pub use transfer::Transfer;
