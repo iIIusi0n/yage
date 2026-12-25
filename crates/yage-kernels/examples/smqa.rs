@@ -131,7 +131,7 @@ fn fp8_bytes(device: &Device, stream: &Stream, _rng: &mut Rng) -> Result<bool, B
     let loaded: &[bf16] = out.get("loaded");
     let wrong: Vec<u8> = codes
         .iter()
-        .filter(|&&b| b & 0x7f != 0x7f)
+        .filter(|&&b| b & 0x78 != 0x78)
         .filter(|&&b| {
             let want = smqa::e4m3_value(b) * if b < 128 { 1.0 } else { 0.125 };
             let (r, j) = (b as usize / 128, b as usize % 128);
@@ -139,7 +139,7 @@ fn fp8_bytes(device: &Device, stream: &Stream, _rng: &mut Rng) -> Result<bool, B
         })
         .copied()
         .collect();
-    println!("fp8 decode: {} of 254 codes wrong {:02x?}", wrong.len(), &wrong[..wrong.len().min(16)]);
+    println!("fp8_143 decode: {} of 240 codes wrong {:02x?}", wrong.len(), &wrong[..wrong.len().min(16)]);
     Ok(!wrong.is_empty())
 }
 

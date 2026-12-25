@@ -147,10 +147,10 @@ static inline float128 yage_bf16_to_f32_linear(bfloat128 input)
 // `x` rounded to BF16 (RHNE) in elements [0, 64); store it with v_bf16_st_tnsr_partial(..., 63, 0).
 static inline bfloat128 yage_f32_to_bf16_lo64(float64 x)
 {
-    const bfloat128 sparse = v_convert_f32_to_bf16_b(x, 0, SW_RHNE, (bfloat128)0);
-    bfloat128 packed = v_bf16_pack_b(sparse, SW_GROUP_0 | SW_STRIDE_2, (bfloat128)0);
+    const bfloat128 sparse = v_convert_f32_to_bf16_b(x, 0, SW_RHNE, yage_undef_bf16());
+    bfloat128 packed = v_bf16_pack_b(sparse, SW_GROUP_0 | SW_STRIDE_2, yage_undef_bf16());
     packed = v_bf16_pack_b(sparse, SW_GROUP_1 | SW_STRIDE_2, packed);
-    return v_bf16_mov_dual_group_pack_b(packed, SW_PACK21, (bfloat128)0);
+    return v_bf16_mov_dual_group_pack_b(packed, SW_PACK21, yage_undef_bf16());
 }
 
 // `lo` in elements [0, 64) and `hi` in [64, 128) rounded to BF16 (RHNE) in linear lane order.

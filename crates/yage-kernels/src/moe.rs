@@ -12,7 +12,10 @@ use crate::{mxfp4, sigmoid};
 pub const ROUTE: &str = "yage_moe_route";
 pub const ROUTE_MANY: &str = "yage_moe_route_many";
 pub const UP: &str = "yage_moe_up";
+pub const UP_PAIRED: &str = "yage_moe_up_paired";
 pub const DOWN: &str = "yage_moe_down";
+pub const DOWN_PAIRED: &str = "yage_moe_down_paired";
+pub const PAIR: &str = "yage_moe_pair";
 pub const COMBINE: &str = "yage_moe_combine";
 pub const COMBINE_NORM: &str = "yage_moe_combine_norm";
 pub const COUNT: &str = "yage_moe_count";
@@ -37,11 +40,14 @@ pub const MME_THRESHOLD: u64 = 128;
 /// SRAM-slicing limit (preventing weight spills to HBM).
 const MAX_TILE_CHUNK: u64 = 512;
 
-pub(crate) const KERNELS: [Kernel; 12] = [
+pub(crate) const KERNELS: [Kernel; 15] = [
     Kernel { guid: ROUTE, elf: elfs::MOE_ROUTE, instantiate: instantiate_route, in_place: &[] },
     Kernel { guid: ROUTE_MANY, elf: elfs::MOE_ROUTE_MANY, instantiate: instantiate_route, in_place: &[] },
+    Kernel { guid: PAIR, elf: elfs::MOE_PAIR, instantiate: instantiate_pair, in_place: &[] },
     Kernel { guid: UP, elf: elfs::MOE_UP, instantiate: instantiate_up, in_place: &[] },
+    Kernel { guid: UP_PAIRED, elf: elfs::MOE_UP_PAIRED, instantiate: instantiate_up_paired, in_place: &[] },
     Kernel { guid: DOWN, elf: elfs::MOE_DOWN, instantiate: instantiate_down, in_place: &[] },
+    Kernel { guid: DOWN_PAIRED, elf: elfs::MOE_DOWN_PAIRED, instantiate: instantiate_down_paired, in_place: &[] },
     Kernel { guid: COMBINE, elf: elfs::MOE_COMBINE, instantiate: instantiate_combine, in_place: &[] },
     Kernel { guid: COMBINE_NORM, elf: elfs::MOE_COMBINE_NORM, instantiate: instantiate_combine_norm, in_place: &[] },
     Kernel { guid: COUNT, elf: elfs::MOE_COUNT, instantiate: instantiate_count, in_place: &[] },
@@ -118,6 +124,54 @@ pub fn up(
     clamp: f32,
 ) -> hpu::Result<()> {
     graph.node(UP, &[z, ids, w, scales], &[out], bytemuck::bytes_of(&clamp))
+}
+
+/// Builds a 2-token shared-expert pair plan (`[T * J + 1, 4]` i32) from `ids` `[T, J]` for `experts` experts.
+pub fn pair(graph: &mut Graph, ids: TensorId, experts: usize, name: &str) -> hpu::Result<TensorId> {
+    let &[tokens, slots] = &graph.spec(ids).shape[..] else {
+        return Err(hpu::Error::Invalid("moe::pair: ids must be [T, J]".into()));
+    };
+    let plan = graph.internal(name, DType::I32, &[tokens * slots + 1, 4])?;
+    let e = u32::try_from(experts).map_err(|_| hpu::Error::Invalid("moe::pair: experts".into()))?;
+    graph.node(PAIR, &[ids], &[plan], bytemuck::bytes_of(&e))?;
+    Ok(plan)
+}
+
+/// As [`up`], sharing MXFP4 weight loads across duplicate expert pairs planned by [`pair`].
+pub fn up_paired(
+    graph: &mut Graph,
+    z: TensorId,
+    plan: TensorId,
+    w: TensorId,
+    scales: TensorId,
+    out: TensorId,
+    clamp: f32,
+) -> hpu::Result<()> {
+    graph.node(UP_PAIRED, &[z, plan, w, scales], &[out], bytemuck::bytes_of(&clamp))
+}
+
+/// As [`down_partial_slice`], sharing MXFP4 weight loads across duplicate expert pairs planned by [`pair`].
+#[expect(clippy::too_many_arguments, reason = "matches down_partial_slice plus pair plan")]
+pub fn down_partial_paired_slice(
+    graph: &mut Graph,
+    a: TensorId,
+    plan: TensorId,
+    w: TensorId,
+    scales: TensorId,
+    out: TensorId,
+    s0: u64,
+    count: u64,
+    total: u64,
+    tag: &str,
+) -> hpu::Result<TensorId> {
+    let (&[tokens, slots, _], &[_, width]) = (&graph.spec(a).shape[..], &graph.spec(out).shape[..]) else {
+        return Err(hpu::Error::Invalid("moe::down_paired: a must be [T, J, F] and out [T, L]".into()));
+    };
+    let name = format!("{}.partial{tag}", graph.spec(out).name);
+    let partial = graph.internal(&name, DType::F32, &[tokens, slots, count, width])?;
+    let params = [s0 as u32, total as u32];
+    graph.node(DOWN_PAIRED, &[a, plan, w, scales], &[partial], bytemuck::cast_slice(&params))?;
+    Ok(partial)
 }
 
 /// Expert GEMM 2 and the weighted combine: `a` bf16 `[T, J, F]`, `ids` i32 `[T, J]`, `weights` f32 `[T, J]`, `w` u8
@@ -214,7 +268,12 @@ pub fn combine_norm_parts(
         [p0] => (p0, p0, p0),
         [p0, p1] => (p0, p1, p0),
         [p0, p1, p2] => (p0, p1, p2),
-        _ => return Err(hpu::Error::Invalid(format!("moe::combine_norm_parts: {} parts (expected 1..=3)", partials.len()))),
+        _ => {
+            return Err(hpu::Error::Invalid(format!(
+                "moe::combine_norm_parts: {} parts (expected 1..=3)",
+                partials.len()
+            )));
+        }
     };
     let params = [eps.to_bits(), partials.len() as u32];
     graph.node(COMBINE_NORM, &[p0, p1, p2, ids, weights, norm], &[out], bytemuck::cast_slice(&params))
@@ -452,6 +511,68 @@ fn expert_weights(node: &Node<'_>, w: usize) -> Result<(u64, u64, u64), Refusal>
     Ok((n, k, experts))
 }
 
+fn instantiate_pair(node: &Node<'_>) -> Result<Instance, Refusal> {
+    use api::TensorDataType as T;
+    node.expect(&[T::DATA_I32], &[T::DATA_I32])?;
+    let experts: u32 = node.params().ok_or_else(|| Refusal::params("expected num_experts"))?;
+    if experts == 0 || experts > MAX_EXPERTS as u32 {
+        return Err(Refusal::params(format!("moe_pair experts {experts} > {MAX_EXPERTS}")));
+    }
+    let &[slots, tokens] = node.inputs[0].sizes() else { return Err(Refusal::shape("ids must be [T, J]")) };
+    expect("plan", node.outputs[0].sizes(), &[4, slots * tokens + 1])?;
+    Ok(Instance {
+        index_space: vec![1],
+        inputs: vec![Access::Whole],
+        outputs: vec![Access::Whole],
+        scalars: vec![experts],
+    })
+}
+
+fn instantiate_up_paired(node: &Node<'_>) -> Result<Instance, Refusal> {
+    use api::TensorDataType as T;
+    node.expect(&[T::DATA_BF16, T::DATA_I32, T::DATA_U8, T::DATA_U8], &[T::DATA_BF16])?;
+    let clamp: f32 = node.params().ok_or_else(|| Refusal::params("expected the clamp"))?;
+    let (f, l, _) = expert_weights(node, 2)?;
+    let &[_, tokens] = node.inputs[0].sizes() else { return Err(Refusal::shape("z must be [T, L]")) };
+    expect("z", node.inputs[0].sizes(), &[l, tokens])?;
+    let &[_, slots, t_out] = node.outputs[0].sizes() else { return Err(Refusal::shape("out must be [T, J, F]")) };
+    if t_out != tokens || f % COLUMNS as u64 != 0 {
+        return Err(Refusal::shape("moe_up_paired out shape"));
+    }
+    expect("out", node.outputs[0].sizes(), &[f, slots, tokens])?;
+    expect("plan", node.inputs[1].sizes(), &[4, slots * tokens + 1])?;
+    Ok(Instance {
+        index_space: vec![TPCS],
+        inputs: vec![Access::Whole; 4],
+        outputs: vec![Access::Whole],
+        scalars: vec![clamp.to_bits(), (1.0 / clamp).to_bits(), TPCS as u32],
+    })
+}
+
+fn instantiate_down_paired(node: &Node<'_>) -> Result<Instance, Refusal> {
+    use api::TensorDataType as T;
+    node.expect(&[T::DATA_BF16, T::DATA_I32, T::DATA_U8, T::DATA_U8], &[T::DATA_F32])?;
+    let [s0, total]: [u32; 2] = node.params().ok_or_else(|| Refusal::params("expected [s0, total_chunks]"))?;
+    let (l, f, _) = expert_weights(node, 2)?;
+    let &[_, slots, tokens] = node.inputs[0].sizes() else { return Err(Refusal::shape("a must be [T, J, F]")) };
+    expect("a", node.inputs[0].sizes(), &[f, slots, tokens])?;
+    expect("plan", node.inputs[1].sizes(), &[4, slots * tokens + 1])?;
+    let &[_, chunks, _, _] = node.outputs[0].sizes() else {
+        return Err(Refusal::shape("partial must be [T, J, S, L]"));
+    };
+    expect("partial", node.outputs[0].sizes(), &[l, chunks, slots, tokens])?;
+    let total64 = u64::from(total);
+    if chunks == 0 || total64 == 0 || u64::from(s0) + chunks > total64 || f % (total64 * INPUT_STEP as u64) != 0 {
+        return Err(Refusal::shape("moe_down_paired chunks"));
+    }
+    Ok(Instance {
+        index_space: vec![TPCS],
+        inputs: vec![Access::Whole; 4],
+        outputs: vec![Access::Whole],
+        scalars: vec![TPCS as u32, s0, total],
+    })
+}
+
 fn instantiate_up(node: &Node<'_>) -> Result<Instance, Refusal> {
     use api::TensorDataType as T;
     node.expect(&[T::DATA_BF16, T::DATA_I32, T::DATA_U8, T::DATA_U8], &[T::DATA_BF16])?;
@@ -487,14 +608,8 @@ fn instantiate_down(node: &Node<'_>) -> Result<Instance, Refusal> {
     };
     expect("partial", node.outputs[0].sizes(), &[l, chunks, slots, tokens])?;
     let total64 = u64::from(total);
-    if chunks == 0
-        || total64 == 0
-        || u64::from(s0) + chunks > total64
-        || f % (total64 * INPUT_STEP as u64) != 0
-    {
-        return Err(Refusal::shape(format!(
-            "{f} inputs do not split into {s0}..+{chunks} of {total} chunks of 128s"
-        )));
+    if chunks == 0 || total64 == 0 || u64::from(s0) + chunks > total64 || f % (total64 * INPUT_STEP as u64) != 0 {
+        return Err(Refusal::shape(format!("{f} inputs do not split into {s0}..+{chunks} of {total} chunks of 128s")));
     }
     Ok(Instance {
         index_space: vec![TPCS],

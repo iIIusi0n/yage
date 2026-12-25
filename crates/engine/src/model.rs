@@ -143,6 +143,8 @@ pub struct Model {
     decoded: Vec<Entry>,
     /// How many of a decode step's entries the device takes as live: the value of the buffer `live`.
     live: usize,
+    /// Last uploaded `sample.params` rows (`[inv_temp_log2, floor_delta, masked_id_bits, 0]`); zero = skip filter.
+    sample_params: [[f32; 4]; MAX_STEP_SEQUENCES],
     /// The sequence whose drafts `verify.ids` holds.
     drafted: Option<usize>,
     depth: usize,
@@ -243,9 +245,19 @@ impl Model {
             rows,
             decoded: Vec::new(),
             live: MAX_STEP_SEQUENCES,
+            sample_params: [[0.0; 4]; MAX_STEP_SEQUENCES],
             drafted: None,
             device,
         })
+    }
+
+    pub(super) fn set_sample_params(&mut self, rows: &[[f32; 4]]) -> Result<()> {
+        if self.sample_params[..rows.len()] != *rows {
+            let buf = self.resident.get("sample.params").expect("loaded with the blocks");
+            self.transfer.upload_queued(&self.stream, bytemuck::cast_slice(rows), buf, 0)?;
+            self.sample_params[..rows.len()].copy_from_slice(rows);
+        }
+        Ok(())
     }
 
     pub fn config(&self) -> &Config {

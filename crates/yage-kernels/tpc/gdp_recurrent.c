@@ -23,9 +23,12 @@
 // The column of alpha in the gates (src/gdp.rs ALPHA).
 #define ALPHA 128
 
-// The head's state (one row of 64 value lanes per key column) and the last pass's key broadcasts.
+// The head's state (one row of 64 value lanes per key column), the last pass's key broadcasts,
+// and the current token's 4 preloaded keys + batched inv_norms (67 KiB VLM <= 80 KiB).
 __local__ float64 cols[DK];
 __local__ float64 keys[DK];
+__local__ float128 tok_keys[4];
+__local__ float64 tok_invs[4];
 
 // A BF16 row of 128 as f32: element 2i + p in lane i of v1 (p = 0) or v2 (p = 1).
 static inline float128 row128(tensor t, int e, int w, int b)
@@ -34,10 +37,32 @@ static inline float128 row128(tensor t, int e, int w, int b)
     return v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, t));
 }
 
-// rsqrt(sum of squares + 1e-6) of a row128, broadcast; lane order does not matter for the sum.
-static inline float64 inv_norm(float128 x)
+// Compute rsqrt(sum(x_j^2) + QK_EPS) for 4 keys in one dual-group fold + one yage_rsqrt (bit-identical to 4x inv_norm).
+static inline void batch_inv_norm4(float128 x0, float128 x1, float128 x2, float128 x3, uint64 odd_dual,
+                                   uint64 high_dual, uchar256 own)
 {
-    return yage_rsqrt(yage_lane_sum(v_f32_mac_b(x.v2, x.v2, x.v1 * x.v1)) + QK_EPS);
+    const float64 s0 = v_f32_mac_b(x0.v2, x0.v2, x0.v1 * x0.v1);
+    const float64 s1 = v_f32_mac_b(x1.v2, x1.v2, x1.v1 * x1.v1);
+    const float64 s2 = v_f32_mac_b(x2.v2, x2.v2, x2.v1 * x2.v1);
+    const float64 s3 = v_f32_mac_b(x3.v2, x3.v2, x3.v1 * x3.v1);
+    const float64 k0 = v_f32_sel_eq_u32_b(odd_dual, 0, s0, s1);
+    const float64 g0 = v_f32_sel_eq_u32_b(odd_dual, 0, s1, s0);
+    const float64 k1 = v_f32_sel_eq_u32_b(odd_dual, 0, s2, s3);
+    const float64 g1 = v_f32_sel_eq_u32_b(odd_dual, 0, s3, s2);
+    const float64 e0 = k0 + v_f32_mov_dual_group_all_b(g0, 0xffffffff, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), yage_undef_f32());
+    const float64 e1 = k1 + v_f32_mov_dual_group_all_b(g1, 0xffffffff, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), yage_undef_f32());
+    const float64 kh = v_f32_sel_eq_u32_b(high_dual, 0, e0, e1);
+    const float64 gh = v_f32_sel_eq_u32_b(high_dual, 0, e1, e0);
+    float64 f = kh + v_f32_mov_dual_group_all_b(gh, 0xffffffff, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), yage_undef_f32());
+    f += v_f32_mov_group_b(f, 0xffffffff, 63, yage_undef_f32());
+    f += v_f32_shuffle_b(f, own ^ (unsigned char)1, 0, yage_undef_f32());
+    f += v_f32_shuffle_b(f, own ^ (unsigned char)2, 0, yage_undef_f32());
+    f += v_f32_shuffle_b(f, own ^ (unsigned char)4, 0, yage_undef_f32());
+    const float64 inv4 = yage_rsqrt(f + QK_EPS);
+    tok_invs[0] = v_f32_mov_dual_group_all_b(inv4, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), yage_undef_f32());
+    tok_invs[1] = v_f32_mov_dual_group_all_b(inv4, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), yage_undef_f32());
+    tok_invs[2] = v_f32_mov_dual_group_all_b(inv4, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), yage_undef_f32());
+    tok_invs[3] = v_f32_mov_dual_group_all_b(inv4, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), yage_undef_f32());
 }
 
 // 64 BF16 elements in linear lane order.
@@ -117,6 +142,11 @@ void main(tensor qkv, tensor proj, tensor gates, tensor norm, tensor slots, tens
     const int window = get_dim_size(qkv, 1);
     const int k_col = heads * DK;
     const int v_col = heads * DK * 4;
+    const uint64 lane = read_lane_id_4b_b();
+    const uint64 odd_dual = lane & 16u;
+    const uint64 high_dual = lane & 32u;
+    const uchar256 lane_b = read_lane_id_1b_b() >> 2;
+    const uchar256 own = (unsigned char)0x80 | ((lane_b & (unsigned char)8) << 2) | (lane_b & (unsigned char)7);
 
     for (int b = start[1]; b < end[1]; ++b) {
         const int5 bc = {0, b, 0, 0, 0};
@@ -139,13 +169,22 @@ void main(tensor qkv, tensor proj, tensor gates, tensor norm, tensor slots, tens
             const float64 weight = yage_bf16_to_f32_linear(v_bf16_ld_tnsr_b(nc, norm)).v1;
 
             for (int t = 0; t < window; ++t) {
+                const float128 rk0 = row128(qkv, k0, t, b);
+                const float128 rk1 = row128(qkv, k0 + DK, t, b);
+                const float128 rk2 = row128(qkv, k0 + 2 * DK, t, b);
+                const float128 rq = row128(qkv, q, t, b);
+                tok_keys[0] = rk0;
+                tok_keys[1] = rk1;
+                tok_keys[2] = rk2;
+                tok_keys[3] = rq;
+                batch_inv_norm4(rk0, rk1, rk2, rq, odd_dual, high_dual, own);
                 float64 u = 0.0f;
                 float64 scale = f32_at(gates, ALPHA + h, t, b, 0);
                 float64 o = 0.0f;
 #pragma nounroll
                 for (int j = 0; j < 4; ++j) {
-                    const float128 key = row128(qkv, j < 3 ? k0 + j * DK : q, t, b);
-                    const float64 inv = inv_norm(key);
+                    const float128 key = tok_keys[j];
+                    const float64 inv = tok_invs[j];
                     const float64 dot = pass(key, scale, u);
                     scale = 1.0f;
                     if (j == 3) {

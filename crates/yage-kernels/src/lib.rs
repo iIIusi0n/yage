@@ -4,6 +4,7 @@
 
 pub mod embed;
 pub mod ffn;
+pub mod fp8_gemm;
 pub mod gdp;
 mod glue;
 pub mod moe;
@@ -37,9 +38,9 @@ static KERNELS: &[&[glue::Kernel]] = &[
         mtp::KERNEL,
         mtp::QUANT,
         mtp::WINDOW,
-        sample::PARTS,
-        sample::KERNEL,
     ],
+    &sample::KERNELS,
+    &fp8_gemm::KERNELS,
     &norm::KERNELS,
     &wide::KERNELS,
     &gdp::KERNELS,

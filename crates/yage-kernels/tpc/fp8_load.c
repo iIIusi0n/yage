@@ -21,7 +21,7 @@ void main(tensor values, tensor scales, tensor seqs, tensor out)
             const int row = page_row + (r & (YAGE_PAGE_ROWS - 1));
             for (int c = start[0]; c < end[0]; ++c) {
                 const int5 vc = {c << 8, row, 0, 0, 0};
-                const bfloat128_pair_t v = yage_e4m3_unpack(v_u8_ld_tnsr_b(vc, values));
+                const bfloat128_pair_t v = yage_fp8_143_unpack(v_u8_ld_tnsr_b(vc, values));
                 const float64 scale = yage_fp8_scales(scales, 2 * c, row);
                 const bfloat128 sa = yage_fp8_splat(scale, 0);
                 const int5 oc = {c << 8, r, b, 0, 0};

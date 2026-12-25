@@ -39,6 +39,8 @@ impl Model {
         let key = (kind, self.shape(&entries, tokens.len()));
         self.recipe(key)?;
         self.queue_target(&entries, tokens, if verify { "verify.ids" } else { "ids" }, key.1)?;
+        let rows = if verify { tokens.len() } else { 1 };
+        self.set_sample_params(&vec![[0.0; 4]; rows])?;
         self.time(key, &[], reps)
     }
 
@@ -61,6 +63,7 @@ impl Model {
         let key = (Kind::Step { tapped: false }, self.shape(&entries, 1));
         self.recipe(key)?;
         self.queue_target(&entries, &tokens, "ids", key.1)?;
+        self.set_sample_params(&vec![[0.0; 4]; size])?;
         self.time(key, &[], reps)
     }
 

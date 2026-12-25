@@ -11,7 +11,7 @@ use half::bf16;
 use hpu::{DType, Graph, TensorId};
 
 use crate::elfs;
-use crate::glue::{Access, DimMap, Instance, Kernel, Node, Refusal, api, expect_sizes};
+use crate::glue::{Access, DimMap, Instance, Kernel, Node, Refusal, TPCS, api, expect_sizes};
 use crate::sigmoid;
 
 /// Key (q and k) head dimension.
@@ -46,7 +46,7 @@ pub(crate) const KERNELS: [Kernel; 9] = [
     Kernel {
         guid: "yage_gdp_conv_decode",
         elf: elfs::GDP_CONV_DECODE,
-        instantiate: instantiate_conv,
+        instantiate: instantiate_conv_decode,
         in_place: &[(2, 3)],
     },
     Kernel { guid: "yage_gdp_conv", elf: elfs::GDP_CONV, instantiate: instantiate_conv, in_place: &[(2, 3)] },
@@ -394,6 +394,15 @@ fn instantiate_out(node: &Node<'_>) -> Result<Instance, Refusal> {
         outputs: vec![Access::Tiled(vec![DimMap::tile(0, 64), DimMap::tile(1, 1), DimMap::all(1)])],
         scalars: params.to_vec(),
     })
+}
+
+fn instantiate_conv_decode(node: &Node<'_>) -> Result<Instance, Refusal> {
+    let mut inst = instantiate_conv(node)?;
+    inst.index_space = vec![TPCS];
+    inst.inputs = vec![Access::Whole; 6];
+    inst.outputs = vec![Access::Whole; 3];
+    inst.scalars.push(TPCS as u32);
+    Ok(inst)
 }
 
 fn instantiate_conv(node: &Node<'_>) -> Result<Instance, Refusal> {

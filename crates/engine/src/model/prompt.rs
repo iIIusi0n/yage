@@ -71,6 +71,7 @@ impl Model {
             Some(ids) => self.queue_target(&entries, &ids, "ids", key.1)?,
             None => self.queue_target(&entries, tokens, "ids", key.1)?,
         }
+        self.set_sample_params(&[[0.0; 4]])?;
         self.launch(key, &[])?;
         let s = &mut self.sequences[seq];
         s.state = tokens.len().min(STATE_SLOTS) - 1;

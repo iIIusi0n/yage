@@ -2,8 +2,41 @@
 //! temperature, min-p, top-k and top-p, then a draw. Defaults are the reference server's: temperature 1, top-p 1,
 //! top-k off, min-p 0, no penalties.
 
+use nemochonk::forward::{SAMPLE_K_MAX, SAMPLE_ROW_WORDS};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
+
+/// Zero-copy view of one row of the device's `final.sample` buffer (`[R, SAMPLE_ROW_WORDS]`).
+#[derive(Clone, Copy, Debug)]
+pub struct FilteredRow<'a> {
+    pub greedy_id: u32,
+    pub max_logit: f32,
+    pub tail_sum: f32,
+    pub candidates: Option<(&'a [u32], &'a [f32])>,
+}
+
+impl<'a> FilteredRow<'a> {
+    pub fn from_words(words: &'a [u32]) -> FilteredRow<'a> {
+        debug_assert!(words.len() >= SAMPLE_ROW_WORDS);
+        let greedy_id = words[0];
+        let max_logit = f32::from_bits(words[1]);
+        let tail_sum = f32::from_bits(words[2]);
+        let count = words[3] as i32;
+        let candidates = (count >= 0 && (count as usize) <= SAMPLE_K_MAX).then(|| {
+            let n = count as usize;
+            (&words[4..4 + n], bytemuck::cast_slice(&words[1028..1028 + n]))
+        });
+        FilteredRow { greedy_id, max_logit, tail_sum, candidates }
+    }
+}
+
+/// Outcome of verifying a draft token from an on-device filtered row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifyPick {
+    Accept,
+    Replace(u32),
+    Fallback,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SamplingParams {
@@ -98,9 +131,147 @@ impl Sampler {
         p.repetition_penalty != 1.0 || p.frequency_penalty != 0.0 || p.presence_penalty != 0.0
     }
 
+    /// Runtime `sample.params` row (`[inv_temp_log2, floor_delta, masked_id_bits, 0]`) for on-device candidate
+    /// filtering, or `None` when greedy or penalties require the full-logits host path.
+    pub fn device_filter_params(&self, masked_id: Option<u32>) -> Option<[f32; 4]> {
+        if self.params.greedy() || self.penalizes() || self.params.min_p > 1.0 {
+            return None;
+        }
+        let inv_t_log2 = std::f32::consts::LOG2_E / self.params.temperature;
+        let threshold = if self.params.min_p > 0.0 { self.params.min_p } else { FLOOR };
+        let floor_delta = (-self.params.temperature * (threshold.ln() - 1e-3)).max(0.0);
+        let masked = masked_id.map_or(-1i32, |id| id as i32);
+        Some([inv_t_log2, floor_delta, f32::from_bits(masked as u32), 0.0])
+    }
+
+    /// Samples directly from an on-device filtered row, returning `None` if the host must fall back to full logits
+    /// (overflow > 1024 candidates, masked argmax, or a rare tail draw).
+    pub fn sample_filtered(&mut self, row: FilteredRow<'_>, masked_id: Option<u32>) -> Option<u32> {
+        let mut weighted = self.weigh_filtered(row, masked_id)?;
+        let u = self.rng.random::<f64>();
+        match weighted.draw(u, None) {
+            Pick::Token(id) => Some(id),
+            Pick::Empty => Some(row.greedy_id),
+            Pick::Unsure => None,
+        }
+    }
+
+    /// Verifies `draft` directly from an on-device filtered row: `Accept` accepts the draft, `Replace(id)` rejects
+    /// with replacement `id`, and `Fallback` asks the caller to fall back to full logits.
+    pub fn verify_filtered(&mut self, row: FilteredRow<'_>, draft: u32, masked_id: Option<u32>) -> VerifyPick {
+        let Some(mut weighted) = self.weigh_filtered(row, masked_id) else {
+            return VerifyPick::Fallback;
+        };
+        let accept = self.rng.random::<f64>();
+        let draw_replacement =
+            |w: &mut Weighted, rng: &mut SmallRng, own: f64| match w.draw(rng.random(), Some((draft, own))) {
+                Pick::Token(id) => VerifyPick::Replace(id),
+                Pick::Empty => VerifyPick::Replace(row.greedy_id),
+                Pick::Unsure => VerifyPick::Fallback,
+            };
+        match weighted.candidates.iter().find(|c| c.0 == draft) {
+            Some(&(_, w)) => {
+                let own = f64::from(w);
+                if accept < own / weighted.total {
+                    VerifyPick::Accept
+                } else {
+                    draw_replacement(&mut weighted, &mut self.rng, own)
+                }
+            }
+            None if !weighted.partial => draw_replacement(&mut weighted, &mut self.rng, 0.0),
+            None => {
+                // `draft` is in the < FLOOR tail: if `accept` could possibly accept it, fall back to full logits.
+                if accept < f64::from(FLOOR) / weighted.total {
+                    return VerifyPick::Fallback;
+                }
+                let u = self.rng.random::<f64>();
+                let lo = weighted.reach(u * (weighted.total - f64::from(FLOOR)).max(0.0), false, Some(draft));
+                let hi = weighted.reach(u * weighted.total, false, Some(draft));
+                match (lo, hi) {
+                    (Some(i), Some(j)) if i == j => VerifyPick::Replace(weighted.candidates[i].0),
+                    _ => VerifyPick::Fallback,
+                }
+            }
+        }
+    }
+
+    fn weigh_filtered(&self, row: FilteredRow<'_>, masked_id: Option<u32>) -> Option<Weighted> {
+        let p = &self.params;
+        if p.greedy() || self.penalizes() || masked_id == Some(row.greedy_id) {
+            return None;
+        }
+        let (ids, logits) = row.candidates?;
+        let max = row.max_logit;
+        if !max.is_finite() || !row.tail_sum.is_finite() {
+            return None;
+        }
+        let mut weighted =
+            Weighted { candidates: Vec::with_capacity(ids.len()), ordered: 0, total: 0.0, partial: false };
+        if p.min_p > 0.0 {
+            if p.min_p > 1.0 {
+                return Some(weighted);
+            }
+            for (&id, &l) in ids.iter().zip(logits) {
+                if Some(id) != masked_id && l.is_finite() {
+                    let w = weight(l, max, p.temperature);
+                    if w >= p.min_p {
+                        weighted.candidates.push((id, w));
+                    }
+                }
+            }
+            weighted.keep(weighted.candidates.len());
+            return self.filter_top_k_p(weighted);
+        }
+        if p.top_k > 0 {
+            let k = p.top_k as usize;
+            for (&id, &l) in ids.iter().zip(logits) {
+                if Some(id) != masked_id && l.is_finite() {
+                    let w = weight(l, max, p.temperature);
+                    if w >= FLOOR {
+                        weighted.candidates.push((id, w));
+                    }
+                }
+            }
+            weighted.partial = true;
+            if k < weighted.candidates.len() {
+                weighted.order(k);
+                weighted.keep(k);
+            } else if k == weighted.candidates.len() {
+                weighted.keep(k);
+            } else {
+                return None;
+            }
+            return self.filter_top_p(weighted);
+        }
+        for (&id, &l) in ids.iter().zip(logits) {
+            if Some(id) != masked_id && l.is_finite() {
+                let w = weight(l, max, p.temperature);
+                weighted.total += f64::from(w);
+                if w >= FLOOR {
+                    weighted.candidates.push((id, w));
+                }
+            }
+        }
+        weighted.total += f64::from(row.tail_sum);
+        weighted.partial = true;
+        self.filter_top_k_p(weighted)
+    }
+
     /// The next token from the logits of the last position; `allowed` masks tokens out when it returns false.
     pub fn sample(&mut self, logits: &mut [f32], allowed: impl Fn(u32) -> bool) -> u32 {
         self.sample_in(logits, allowed, &ATTEMPTS)
+    }
+
+    /// As [`Sampler::sample`], masking at most a single `masked_id` in O(1) and using AVX2 for the row max.
+    pub fn sample_masked(&mut self, logits: &mut [f32], masked_id: Option<u32>) -> u32 {
+        let max = self.penalize_masked(logits, masked_id);
+        self.sample_from_max(logits, max, &ATTEMPTS)
+    }
+
+    /// As [`Sampler::verify`], masking at most a single `masked_id` in O(1) and using AVX2 for the row max.
+    pub fn verify_masked(&mut self, logits: &mut [f32], draft: u32, masked_id: Option<u32>) -> Option<u32> {
+        let max = self.penalize_masked(logits, masked_id);
+        self.verify_from_max(logits, max, draft, &ATTEMPTS)
     }
 
     /// Verifies `draft`, a token proposed with certainty: `None` accepts it, with probability p(draft) under
@@ -111,6 +282,21 @@ impl Sampler {
 
     fn sample_in(&mut self, logits: &mut [f32], allowed: impl Fn(u32) -> bool, attempts: &[bool]) -> u32 {
         let max = self.penalize(logits, allowed);
+        self.sample_from_max(logits, max, attempts)
+    }
+
+    fn verify_in(
+        &mut self,
+        logits: &mut [f32],
+        draft: u32,
+        allowed: impl Fn(u32) -> bool,
+        attempts: &[bool],
+    ) -> Option<u32> {
+        let max = self.penalize(logits, allowed);
+        self.verify_from_max(logits, max, draft, attempts)
+    }
+
+    fn sample_from_max(&mut self, logits: &[f32], max: f32, attempts: &[bool]) -> u32 {
         if self.params.greedy() {
             return argmax(logits);
         }
@@ -126,14 +312,7 @@ impl Sampler {
         argmax(logits)
     }
 
-    fn verify_in(
-        &mut self,
-        logits: &mut [f32],
-        draft: u32,
-        allowed: impl Fn(u32) -> bool,
-        attempts: &[bool],
-    ) -> Option<u32> {
-        let max = self.penalize(logits, allowed);
+    fn verify_from_max(&mut self, logits: &[f32], max: f32, draft: u32, attempts: &[bool]) -> Option<u32> {
         if self.params.greedy() {
             let id = argmax(logits);
             return (id != draft).then_some(id);
@@ -160,8 +339,18 @@ impl Sampler {
         Some(argmax(logits))
     }
 
-    /// Applies the penalties and the mask in place and returns the largest logit.
-    fn penalize(&self, logits: &mut [f32], allowed: impl Fn(u32) -> bool) -> f32 {
+    /// Applies penalties and optional single-token mask in O(1), then finds max with AVX2.
+    fn penalize_masked(&self, logits: &mut [f32], masked_id: Option<u32>) -> f32 {
+        self.apply_penalties(logits);
+        if let Some(id) = masked_id
+            && let Some(slot) = logits.get_mut(id as usize)
+        {
+            *slot = f32::NEG_INFINITY;
+        }
+        max_f32(logits)
+    }
+
+    fn apply_penalties(&self, logits: &mut [f32]) {
         let p = &self.params;
         if p.repetition_penalty != 1.0 {
             let rp = p.repetition_penalty;
@@ -178,6 +367,11 @@ impl Sampler {
                 logits[idx] -= fp * self.output_counts[idx] as f32 + pp;
             }
         }
+    }
+
+    /// Applies the penalties and the mask in place and returns the largest logit.
+    fn penalize(&self, logits: &mut [f32], allowed: impl Fn(u32) -> bool) -> f32 {
+        self.apply_penalties(logits);
         let mut max = f32::NEG_INFINITY;
         for (id, l) in logits.iter_mut().enumerate() {
             if !allowed(id as u32) {
@@ -562,6 +756,42 @@ impl Weighted {
     }
 }
 
+fn max_f32(logits: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime check confirmed AVX2 support.
+        return unsafe { max_f32_avx2(logits) };
+    }
+    logits.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn max_f32_avx2(logits: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+
+    let (chunks, rem) = logits.as_chunks::<32>();
+    let mut m0 = _mm256_set1_ps(f32::NEG_INFINITY);
+    let mut m1 = m0;
+    let mut m2 = m0;
+    let mut m3 = m0;
+    for c in chunks {
+        let p = c.as_ptr();
+        // SAFETY: `c` is `[f32; 32]`.
+        unsafe {
+            m0 = _mm256_max_ps(m0, _mm256_loadu_ps(p));
+            m1 = _mm256_max_ps(m1, _mm256_loadu_ps(p.add(8)));
+            m2 = _mm256_max_ps(m2, _mm256_loadu_ps(p.add(16)));
+            m3 = _mm256_max_ps(m3, _mm256_loadu_ps(p.add(24)));
+        }
+    }
+    let m = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
+    let mut lanes = [f32::NEG_INFINITY; 8];
+    // SAFETY: `lanes` is `[f32; 8]`.
+    unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), m) };
+    lanes.into_iter().chain(rem.iter().copied()).fold(f32::NEG_INFINITY, f32::max)
+}
+
 fn argmax(logits: &[f32]) -> u32 {
     logits.iter().enumerate().fold(0, |best, (i, &v)| if v > logits[best] { i } else { best }) as u32
 }
@@ -703,9 +933,78 @@ mod tests {
             }
             assert!(max_rel_err < 1e-5, "temp {temp}: max_rel_err {max_rel_err}");
             // Masked (-inf) and deep-tail lanes contribute zero without NaN.
-            let masked = [f32::NEG_INFINITY, max - 90.0 * temp, f32::NEG_INFINITY, max - 20.0 * temp, 0.0, 0.0, 0.0, 0.0];
+            let masked =
+                [f32::NEG_INFINITY, max - 90.0 * temp, f32::NEG_INFINITY, max - 20.0 * temp, 0.0, 0.0, 0.0, 0.0];
             let got = fast_exp_tail_x8(masked, max, inv_t_log2);
             assert!(got.is_finite() && got > 0.0);
+        }
+    }
+
+    #[test]
+    fn filtered_sampling_and_verify_match_full_logits() {
+        let vocab = 16_384usize;
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut uniform = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let variants = [
+            (SamplingParams { temperature: 0.7, top_p: 0.95, ..Default::default() }, None),
+            (SamplingParams { temperature: 0.8, top_p: 0.9, ..Default::default() }, Some(2u32)),
+            (SamplingParams { temperature: 1.0, top_k: 40, ..Default::default() }, None),
+            (SamplingParams { temperature: 1.2, min_p: 0.05, top_p: 0.9, ..Default::default() }, Some(2u32)),
+        ];
+        for (vi, (params, masked_id)) in variants.into_iter().enumerate() {
+            let params = SamplingParams { seed: Some(42 + vi as u64), ..params };
+            let mut filt = Sampler::new(params.clone(), vocab, &[]);
+            let mut full = Sampler::new(params.clone(), vocab, &[]);
+            let dp = filt.device_filter_params(masked_id).expect("filterable");
+            for round in 0..200 {
+                let mut logits: Vec<f32> = (0..vocab).map(|_| uniform() * 14.0 - 20.0).collect();
+                for k in 0..30 {
+                    let id = ((uniform() * vocab as f32) as usize) % vocab;
+                    logits[id] = 10.0 - k as f32 * 0.25;
+                }
+                let greedy_id = argmax(&logits);
+                let max_logit = logits[greedy_id as usize];
+                let floor = max_logit - dp[1];
+                let mut ids = Vec::new();
+                let mut vals = Vec::new();
+                let mut tail = 0.0f64;
+                for (id, &l) in logits.iter().enumerate() {
+                    if Some(id as u32) == masked_id {
+                        continue;
+                    }
+                    if l >= floor {
+                        ids.push(id as u32);
+                        vals.push(l);
+                    } else {
+                        tail += f64::from(((l - max_logit) / params.temperature).exp());
+                    }
+                }
+                let row = FilteredRow {
+                    greedy_id,
+                    max_logit,
+                    tail_sum: tail as f32,
+                    candidates: (ids.len() <= SAMPLE_K_MAX).then_some((&ids, &vals)),
+                };
+                if round % 3 == 0 {
+                    let draft = ids.get(round % ids.len().max(1)).copied().unwrap_or(0);
+                    let a = match filt.verify_filtered(row, draft, masked_id) {
+                        VerifyPick::Accept => None,
+                        VerifyPick::Replace(id) => Some(id),
+                        VerifyPick::Fallback => filt.verify_masked(&mut logits.clone(), draft, masked_id),
+                    };
+                    let b = full.verify_masked(&mut logits, draft, masked_id);
+                    assert_eq!(a, b, "verify variant {vi} round {round}");
+                } else {
+                    let a = filt
+                        .sample_filtered(row, masked_id)
+                        .unwrap_or_else(|| filt.sample_masked(&mut logits.clone(), masked_id));
+                    let b = full.sample_masked(&mut logits, masked_id);
+                    assert_eq!(a, b, "sample variant {vi} round {round}");
+                }
+            }
         }
     }
 }

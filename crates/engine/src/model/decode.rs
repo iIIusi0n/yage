@@ -1,6 +1,6 @@
 //! Decode steps of a batch, speculative steps of one sequence, and the MTP layer's passes after them.
 
-use nemochonk::forward::VERIFY_ID_STRIDE;
+use nemochonk::forward::{SAMPLE_ROW_WORDS, VERIFY_ID_STRIDE};
 
 use super::recipes::batch_sizes;
 use super::state::staging;
@@ -11,46 +11,71 @@ impl Model {
     /// One step of one token for each entry's sequence (each at most once), padded to a power of two. Returns the
     /// target's greedy token after each entry. Follow it with [`Model::follow`], or [`Model::draft`] for one alone.
     pub fn decode(&mut self, batch: &[Entry]) -> Result<Vec<u32>> {
-        let size = self.launch_decode(batch)?;
+        let size = self.launch_decode(batch, &[])?;
         let mut greedy = self.download_ids("final.ids", size)?;
         greedy.truncate(batch.len());
         Ok(greedy)
     }
 
-    /// As [`Model::decode`], downloading only the requested `sampled` logits rows (and `final.ids` when `need_greedy`)
-    /// in a single stream synchronization.
-    pub(crate) fn decode_with_logits(
+    /// As [`Model::decode`], running on-device candidate filtering for rows with `params[i][0] > 0` and downloading
+    /// `final.ids` (if `need_greedy`), `final.sample` (`8.3 KiB/row` for `filtered`), and full `final.logits` (only
+    /// for `full_logits`, e.g. requests with repetition/frequency/presence penalties) in one stream synchronization.
+    pub(crate) fn decode_sampled(
         &mut self,
         batch: &[Entry],
-        sampled: &[usize],
+        params: &[[f32; 4]],
+        filtered: &[usize],
+        full_logits: &[usize],
         need_greedy: bool,
-    ) -> Result<(Vec<u32>, Vec<f32>)> {
-        let _size = self.launch_decode(batch)?;
+    ) -> Result<(Vec<u32>, Vec<u32>, Vec<f32>)> {
+        let _size = self.launch_decode(batch, params)?;
         let vocab = self.cfg.vocab;
         let row_bytes = (vocab * 4) as u64;
-        if !need_greedy && sampled.len() == batch.len() {
-            let mut logits = vec![0f32; vocab * sampled.len()];
-            self.transfer.download(&self.stream, &self.scratch["final.logits"], 0, bytemuck::cast_slice_mut(&mut logits))?;
-            return Ok((Vec::new(), logits));
+        let sample_row_bytes = (SAMPLE_ROW_WORDS * 4) as u64;
+        if !need_greedy && full_logits.is_empty() && filtered.len() == batch.len() {
+            let mut sample = vec![0u32; SAMPLE_ROW_WORDS * filtered.len()];
+            self.transfer.download(
+                &self.stream,
+                &self.scratch["final.sample"],
+                0,
+                bytemuck::cast_slice_mut(&mut sample),
+            )?;
+            return Ok((Vec::new(), sample, Vec::new()));
+        }
+        if !need_greedy && filtered.is_empty() && full_logits.len() == batch.len() {
+            let mut logits = vec![0f32; vocab * full_logits.len()];
+            self.transfer.download(
+                &self.stream,
+                &self.scratch["final.logits"],
+                0,
+                bytemuck::cast_slice_mut(&mut logits),
+            )?;
+            return Ok((Vec::new(), Vec::new(), logits));
         }
         let ids_words = if need_greedy { batch.len() } else { 0 };
-        let ids_bytes = (4 * ids_words) as u64;
-        let mut parts = Vec::with_capacity(usize::from(need_greedy) + sampled.len());
+        let sample_words = filtered.len() * SAMPLE_ROW_WORDS;
+        let logits_words = full_logits.len() * vocab;
+        let mut parts = Vec::with_capacity(usize::from(need_greedy) + filtered.len() + full_logits.len());
         if need_greedy {
-            parts.push((&self.scratch["final.ids"], 0u64, ids_bytes));
+            parts.push((&self.scratch["final.ids"], 0u64, (4 * ids_words) as u64));
+        }
+        let sample_buf = &self.scratch["final.sample"];
+        for &row in filtered {
+            parts.push((sample_buf, row as u64 * sample_row_bytes, sample_row_bytes));
         }
         let logits_buf = &self.scratch["final.logits"];
-        for &row in sampled {
+        for &row in full_logits {
             parts.push((logits_buf, row as u64 * row_bytes, row_bytes));
         }
-        let mut raw = vec![0u32; ids_words + sampled.len() * vocab];
+        let mut raw = vec![0u32; ids_words + sample_words + logits_words];
         staging(&mut self.staging, &self.device)?.download(&self.stream, &parts, bytemuck::cast_slice_mut(&mut raw))?;
-        let logits = bytemuck::cast_slice::<u32, f32>(&raw[ids_words..]).to_vec();
+        let logits = bytemuck::cast_slice::<u32, f32>(&raw[ids_words + sample_words..]).to_vec();
+        let sample = raw[ids_words..ids_words + sample_words].to_vec();
         raw.truncate(ids_words);
-        Ok((raw, logits))
+        Ok((raw, sample, logits))
     }
 
-    fn launch_decode(&mut self, batch: &[Entry]) -> Result<usize> {
+    fn launch_decode(&mut self, batch: &[Entry], params: &[[f32; 4]]) -> Result<usize> {
         if batch.is_empty() || batch.len() > self.sequences() {
             return Err(Error::Request(format!("a decode step of {} sequences", batch.len())));
         }
@@ -68,6 +93,10 @@ impl Model {
         let key = (Kind::Step { tapped: false }, self.shape(&entries, 1));
         self.recipe(key)?;
         self.queue_target(&entries, &tokens, "ids", key.1)?;
+        let mut padded_params = vec![[0.0f32; 4]; size];
+        let copy_n = params.len().min(batch.len());
+        padded_params[..copy_n].copy_from_slice(&params[..copy_n]);
+        self.set_sample_params(&padded_params)?;
         if self.live != batch.len() {
             let live = self.resident.get("live").expect("loaded with the blocks");
             self.transfer.upload_queued(&self.stream, bytemuck::bytes_of(&(batch.len() as i32)), live, 0)?;
@@ -141,7 +170,7 @@ impl Model {
     /// One speculative step of sequence `seq` at `position` (after [`Model::draft`]): the target on `token` and the
     /// drafts. Returns the drafts and the target's greedy token after each of the `depth + 1` tokens.
     pub fn verify(&mut self, seq: usize, token: u32, position: usize) -> Result<(Vec<u32>, Vec<u32>)> {
-        let tokens = self.launch_verify(seq, token, position)?;
+        let tokens = self.launch_verify(seq, token, position, [0.0; 4])?;
         let mut greedy = vec![0u32; tokens];
         let mut ids = vec![0u32; tokens * VERIFY_ID_STRIDE];
         self.transfer.download_pair(
@@ -155,10 +184,33 @@ impl Model {
         Ok((drafts, greedy))
     }
 
-    /// As [`Model::verify`] for sampled decoding: downloads `verify.ids` and all `depth + 1` logits rows in one
-    /// stream synchronization.
+    /// As [`Model::verify`] using on-device logits filtering: downloads `verify.ids` and compact `final.sample`
+    /// (`8.3 KiB/row` instead of `1 MiB/row`) in one stream synchronization.
+    pub(crate) fn verify_filtered(
+        &mut self,
+        seq: usize,
+        token: u32,
+        position: usize,
+        params: [f32; 4],
+    ) -> Result<(Vec<u32>, Vec<u32>)> {
+        let tokens = self.launch_verify(seq, token, position, params)?;
+        let mut ids = vec![0u32; tokens * VERIFY_ID_STRIDE];
+        let mut sample = vec![0u32; tokens * SAMPLE_ROW_WORDS];
+        self.transfer.download_pair(
+            &self.stream,
+            &self.scratch["verify.ids"],
+            bytemuck::cast_slice_mut(&mut ids),
+            &self.scratch["final.sample"],
+            bytemuck::cast_slice_mut(&mut sample),
+        )?;
+        let drafts = ids.into_iter().step_by(VERIFY_ID_STRIDE).skip(1).collect();
+        Ok((drafts, sample))
+    }
+
+    /// As [`Model::verify`] for sampled decoding with penalties: downloads `verify.ids` and all `depth + 1` logits
+    /// rows in one stream synchronization.
     pub(crate) fn verify_sampled(&mut self, seq: usize, token: u32, position: usize) -> Result<(Vec<u32>, Vec<f32>)> {
-        let tokens = self.launch_verify(seq, token, position)?;
+        let tokens = self.launch_verify(seq, token, position, [0.0; 4])?;
         let mut ids = vec![0u32; tokens * VERIFY_ID_STRIDE];
         let mut logits = vec![0f32; tokens * self.cfg.vocab];
         self.transfer.download_pair(
@@ -172,7 +224,7 @@ impl Model {
         Ok((drafts, logits))
     }
 
-    fn launch_verify(&mut self, seq: usize, token: u32, position: usize) -> Result<usize> {
+    fn launch_verify(&mut self, seq: usize, token: u32, position: usize, params: [f32; 4]) -> Result<usize> {
         let tokens = self.draft_depth() + 1;
         self.fit(seq, tokens, position)?;
         if self.drafted != Some(seq) {
@@ -182,6 +234,7 @@ impl Model {
         let key = (Kind::Verify, self.shape(&entries, tokens));
         self.recipe(key)?;
         self.queue_target(&entries, &[token], "verify.ids", key.1)?;
+        self.set_sample_params(&vec![params; tokens])?;
         self.launch(key, &[])?;
         self.sequences[seq].state = tokens - 1;
         Ok(tokens)

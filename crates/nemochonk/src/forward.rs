@@ -13,13 +13,14 @@
 use std::ops::Range;
 
 use hpu::{DType, Graph, TensorId};
-use yage_kernels::{embed, ffn, gdp, moe, mtp, norm, sample, smqa, wide};
+use yage_kernels::{embed, ffn, fp8_gemm, gdp, moe, mtp, norm, sample, smqa, wide};
 
 use crate::config::{Config, Ffn, Mixer};
 use crate::loader::CACHE_TILE;
 use crate::{Error, Result};
 
 pub use yage_kernels::embed::IMAGE_ROW;
+pub use yage_kernels::sample::{SAMPLE_K_MAX, SAMPLE_PARAMS_COLS, SAMPLE_ROW_WORDS};
 /// Rows per cache page; the pages of a context; a row of the `seqs` and `mtp.seqs` inputs.
 pub use yage_kernels::smqa::{PAGE_ROWS, pages, seqs_row};
 
@@ -203,10 +204,27 @@ pub enum Taps {
     All,
 }
 
+/// Output of read 0 of a wide step: BF16, or fused per-row native `fp8_143` (values + row scales).
+#[derive(Clone, Copy, Debug)]
+enum StepRead0 {
+    Bf16(TensorId),
+    Fp8(TensorId, TensorId),
+}
+
+impl StepRead0 {
+    fn bf16(self) -> TensorId {
+        match self {
+            StepRead0::Bf16(t) => t,
+            StepRead0::Fp8(..) => unreachable!("expected BF16 wide read"),
+        }
+    }
+}
+
 /// The routed experts of one MoE block between `Forward::moe_experts` and `Forward::moe_latent_out`.
 struct Experts {
     ids: TensorId,
     weights: TensorId,
+    plan: Option<TensorId>,
     rest: ExpertsRest,
     /// `latent_out` (for MME or tapped graphs) or `latent_normed` (when combine + RMSNorm are fused).
     out: TensorId,
@@ -323,11 +341,14 @@ impl<'a> Forward<'a> {
         self.greedy(logits)
     }
 
-    /// The greedy token of each row of `logits` `[R, V]`: `final.ids` i32 `[R]`.
+    /// The greedy token of each row of `logits` `[R, V]`: `final.ids` i32 `[R]`, plus on-device candidate filtering
+    /// into `final.sample` i32 `[R, SAMPLE_ROW_WORDS]` controlled by `sample.params` f32 `[R, 4]`.
     pub fn greedy(&mut self, logits: TensorId) -> Result<TensorId> {
         let rows = self.graph.spec(logits).shape[0];
+        let params = self.shared("sample.params", DType::F32, &[rows, sample::SAMPLE_PARAMS_COLS as u64])?;
         let ids = self.graph.external("final.ids", DType::I32, &[rows])?;
-        sample::argmax(&mut self.graph, logits, ids)?;
+        let sample_out = self.graph.external("final.sample", DType::I32, &[rows, sample::SAMPLE_ROW_WORDS as u64])?;
+        sample::argmax_and_filter(&mut self.graph, logits, params, ids, sample_out)?;
         Ok(ids)
     }
 
@@ -338,15 +359,45 @@ impl<'a> Forward<'a> {
         let image = self.graph.external("image", DType::BF16, &[t, d as u64])?;
         let streams = self.streams("streams_in", false)?;
         embed::embed(&mut self.graph, ids, table, image, streams)?;
-        let (_, reads) = self.run(streams, 0..self.cfg.blocks.len())?;
-        let head = self.weight("lm_head", DType::BF16, &[v, d])?;
+        let (_, read0, _) = self.run(streams, 0..self.cfg.blocks.len())?;
+        let hidden = read0.bf16();
         let (hidden, rows) = match logits {
-            Logits::All => (reads[0], t),
-            Logits::Last => self.last_rows(reads[0], "final.hidden_last")?,
+            Logits::All => (hidden, t),
+            Logits::Last => self.last_rows(hidden, "final.hidden_last")?,
         };
+        let head = self.weight("lm_head", DType::BF16, &[v, d])?;
         let logits = self.activation("final.logits", DType::F32, &[rows, v as u64], true)?;
         self.graph.gemm(hidden, head, logits, false, true)?;
         Ok(logits)
+    }
+
+    /// Quantizes `x` bf16 `[T, k]` per row to continuous native `fp8_143` `[T, k]` + `f32 [T]`.
+    fn quant_fp8(&mut self, x: TensorId, k: usize, name: &str) -> Result<(TensorId, TensorId)> {
+        let q = self.graph.internal(&format!("{name}.f8"), DType::F8E4M3, &[self.tokens, k as u64])?;
+        let s = self.graph.internal(&format!("{name}.s"), DType::F32, &[self.tokens])?;
+        fp8_gemm::act_quant(&mut self.graph, x, q, s)?;
+        Ok((q, s))
+    }
+
+    /// Per-channel W8A8 FP8 linear `out = bf16((act_f8 @ w.fp8^T) * (s_a * w.scales))`.
+    #[expect(clippy::too_many_arguments, reason = "explicit weight, scratch and output names")]
+    fn gemm_fp8_bf16(
+        &mut self,
+        act_f8: TensorId,
+        s_a: TensorId,
+        weight: &str,
+        scratch: &str,
+        n: usize,
+        k: usize,
+        out_name: &str,
+    ) -> Result<TensorId> {
+        let w8 = self.weight(&format!("{weight}.fp8"), DType::F8E4M3, &[n, k])?;
+        let sb = self.weight(&format!("{weight}.scales"), DType::F32, &[n])?;
+        let raw = self.graph.internal(&format!("{scratch}.raw"), DType::F32, &[self.tokens, n as u64])?;
+        self.graph.gemm(act_f8, w8, raw, false, true)?;
+        let out = self.rows(out_name, n, false)?;
+        fp8_gemm::rescale_bf16(&mut self.graph, raw, s_a, sb, out)?;
+        Ok(out)
     }
 
     /// The last row of each sequence's window of `rows` `[T, D]`, and their count (B).
@@ -413,7 +464,7 @@ impl<'a> Forward<'a> {
         let w = norm_of(self, ReadPoint::Attention(b))?;
         norm::rms_norm(&mut self.graph, x0, w, xn, eps)?;
         let qn = if self.shape.draft_window().is_some() { None } else { Some(self.index_q_norm(b, xn)?) };
-        let mut experts = self.moe_experts(b, sc, 0)?;
+        let mut experts = self.moe_experts(b, sc)?;
         let attention = self.sparse_mqa(b, xn, qn)?;
         let split_down = self.tokens < moe::MME_THRESHOLD
             && self.taps != Taps::All
@@ -443,7 +494,7 @@ impl<'a> Forward<'a> {
         let quant = self.graph.internal("mtp.last_fp8", DType::F8E4M3, &[rows, d as u64])?;
         mtp::quantize(&mut self.graph, last, quant)?;
         // A contiguous prefix reads 480 MiB instead of 768 MiB per draft without remapping IDs.
-        let v = if self.shape.draft_window().is_some() { v.min(163_840) } else { v };
+        let v = if self.tokens == 1 && self.taps != Taps::All { v.min(163_840) } else { v };
         let head = self.weight("lm_head.fp8", DType::F8E4M3, &[v, d])?;
         let logits = self.graph.internal("mtp.logits", DType::F32, &[rows, v as u64])?;
         self.graph.gemm(quant, head, logits, false, true)?;
@@ -456,89 +507,96 @@ impl<'a> Forward<'a> {
     /// the last step's reads, which are always external.
     pub fn blocks(&mut self, blocks: Range<usize>) -> Result<(TensorId, Vec<TensorId>)> {
         let streams = self.streams("streams_in", true)?;
-        self.run(streams, blocks)
+        let (out, read0, read1) = self.run(streams, blocks)?;
+        let mut reads = vec![read0.bf16()];
+        reads.extend(read1);
+        Ok((out, reads))
     }
 
-    fn run(&mut self, mut streams: TensorId, blocks: Range<usize>) -> Result<(TensorId, Vec<TensorId>)> {
+    fn run(&mut self, mut streams: TensorId, blocks: Range<usize>) -> Result<(TensorId, StepRead0, Option<TensorId>)> {
         let steps = steps(self.cfg, blocks.clone());
         let last = steps.len() - 1;
-        let mut reads = self.step(&steps[0], streams, None, steps.len() == 1)?.1;
+        let (_, mut read0, mut read1) = self.step(&steps[0], streams, None, steps.len() == 1)?;
         let mut next = 1;
         for b in blocks {
             self.graph.boundary();
             let block = &self.cfg.blocks[b];
             // For sparse-MQA + MoE blocks, compute q_norm before moe_up so idx.qi runs alongside wq/wkv_idx.
             let pre_qn = if block.mixer == Mixer::SparseMqa && block.ffn == Ffn::Moe {
-                Some(self.index_q_norm(b, reads[0])?)
+                Some(self.index_q_norm(b, read0.bf16())?)
             } else {
                 None
             };
-            // Split moe_down's 4 input chunks across the block's MME GEMMs (gdp.proj / mixer_out / shared_ffn.h /
-            // shared) so none of those GEMMs run alone on the MME while TPC waits on creation order.
+            // Split moe_down's 4 input chunks across mixer_out / shared_ffn.w1 / shared_ffn.w2 so those MME GEMMs
+            // overlap TPC work. For T>=3 keep moe_down_paired unsplit (single 24-TPC launch overlapping shared.w2)
+            // because Synapse SRAM bundles defer earlier splits past shared.w1 anyway.
             let can_split = self.tokens < moe::MME_THRESHOLD
                 && self.taps != Taps::All
                 && moe::down_chunks(self.cfg.moe.expert_hidden as u64) == 4;
-            let (early_chunks, mixer_out_chunks, shared_h_chunks) = if !can_split {
-                (0u64, 0u64, 0u64)
-            } else if self.tokens == 1 && block.mixer == Mixer::Gdp {
-                // T=1 GDP: 2 chunks fit inside gdp.proj's remaining window, 2 under shared_ffn.h, combine under shared.
-                (2, 0, 2)
-            } else if self.tokens == 1 {
-                // T=1 SMQA: 2 chunks under mixer_out (12.5 us), 2 under shared_ffn.h (12.6 us), combine under shared.
-                (0, 2, 2)
-            } else if self.tokens == 2 && block.mixer == Mixer::Gdp {
-                // T=2 GDP: all 4 chunks fit under gdp.proj + overlap mixer_out.
-                (4, 0, 0)
+            let (mixer_out_chunks, shared_h_chunks) = match (can_split, self.tokens, block.mixer) {
+                (true, 1, Mixer::SparseMqa) => (2u64, 2u64),
+                (true, 1, Mixer::Gdp) => (1, 2),
+                (true, 2, _) => (1, 1),
+                _ => (0, 0),
+            };
+            // On chunked prefill GDP+MoE blocks, create GDP before routed MoE so GDP's TPC stages (conv/prep/solve/
+            // state) overlap MoE's MME batch_gemms instead of serializing behind MoE's TPC kernels in creation order.
+            let gdp_first = self.shape.gdp_chunks() && block.mixer == Mixer::Gdp && block.ffn == Ffn::Moe;
+            let (mut experts, update) = if gdp_first {
+                let update = self.gdp(b, read0)?;
+                let sc = read1.expect("an MoE block reads its shortcut");
+                (Some(self.moe_experts(b, sc)?), update)
             } else {
-                // T>=3 (and T=2 SMQA): keep moe_down unsplit under shared to preserve Synapse SRAM bundles.
-                (0, 0, 0)
-            };
-            let mut experts = match (block.ffn, reads.get(1)) {
-                (Ffn::Moe, Some(&sc)) => Some(self.moe_experts(b, sc, early_chunks)?),
-                (Ffn::Moe, None) => unreachable!("an MoE block reads its shortcut"),
-                _ => None,
-            };
-            let update = match block.mixer {
-                Mixer::Gdp => self.gdp(b, reads[0])?,
-                Mixer::SparseMqa => self.sparse_mqa(b, reads[0], pre_qn)?,
+                let experts = match (block.ffn, read1) {
+                    (Ffn::Moe, Some(sc)) => Some(self.moe_experts(b, sc)?),
+                    (Ffn::Moe, None) => unreachable!("an MoE block reads its shortcut"),
+                    _ => None,
+                };
+                let update = match block.mixer {
+                    Mixer::Gdp => self.gdp(b, read0)?,
+                    Mixer::SparseMqa => self.sparse_mqa(b, read0.bf16(), pre_qn)?,
+                };
+                (experts, update)
             };
             if let Some(x) = experts.as_mut()
                 && mixer_out_chunks > 0
             {
                 self.advance_moe_down(x, mixer_out_chunks, ".a")?;
             }
-            let (s, r) = self.step(&steps[next], streams, Some((update, None)), next == last)?;
-            (streams, reads, next) = (s.expect("a write step"), r, next + 1);
+            let (s, r0, r1) = self.step(&steps[next], streams, Some((update, None)), next == last)?;
+            (streams, read0, read1, next) = (s.expect("a write step"), r0, r1, next + 1);
             if block.ffn == Ffn::None {
                 continue;
             }
+            let fi = read0.bf16();
             let update = match (block.ffn, experts.as_mut()) {
-                (Ffn::Dense, _) => (self.dense_ffn(b, reads[0])?, None),
+                (Ffn::Dense, _) => (self.dense_ffn(b, fi)?, None),
                 (Ffn::Moe, Some(x)) if can_split => {
-                    let (shared, routed) = self.shared_and_routed(b, reads[0], x, shared_h_chunks)?;
+                    let (shared, routed) = self.shared_and_routed(b, fi, x, shared_h_chunks)?;
                     (routed, Some(shared))
                 }
                 (Ffn::Moe, Some(x)) => {
-                    let shared = self.shared_expert(b, reads[0])?;
+                    let shared = self.shared_expert(b, fi)?;
                     let yn = self.moe_latent_out(b, x)?;
                     (self.latent_up(b, yn)?, Some(shared))
                 }
                 _ => unreachable!("routed experts exist exactly for MoE blocks"),
             };
-            let (s, r) = self.step(&steps[next], streams, Some(update), next == last)?;
-            (streams, reads, next) = (s.expect("a write step"), r, next + 1);
+            let (s, r0, r1) = self.step(&steps[next], streams, Some(update), next == last)?;
+            (streams, read0, read1, next) = (s.expect("a write step"), r0, r1, next + 1);
         }
-        Ok((streams, reads))
+        Ok((streams, read0, read1))
     }
 
-    /// One wide-residual step; returns the new streams (if writing) and one tensor per read.
+    /// One wide-residual step; returns the new streams (if writing), read 0 (BF16 or fused FP8), and optional read 1.
     fn step(
         &mut self,
         step: &Step,
         streams: TensorId,
         update: Option<(TensorId, Option<TensorId>)>,
         last: bool,
-    ) -> Result<(Option<TensorId>, Vec<TensorId>)> {
+    ) -> Result<(Option<TensorId>, StepRead0, Option<TensorId>)> {
+        let d = self.cfg.dim;
         let coeffs = self.weight(&format!("{}.coeffs", step.name()), DType::F32, &[wide::COEFFS])?;
         let write = match (step.write, update) {
             (Some(_), Some((update, extra))) => {
@@ -548,25 +606,52 @@ impl<'a> Forward<'a> {
             (None, None) => None,
             _ => unreachable!("a step writes exactly when it has an update"),
         };
-        let mut reads = Vec::new();
-        for point in &step.reads {
-            let norm = self.weight(&point.norm_name(), DType::BF16, &[self.cfg.dim])?;
-            let out = self.rows(&point.tensor_name(), self.cfg.dim, last)?;
-            reads.push(wide::Read { norm, eps: self.cfg.norm_eps, out });
-        }
-        wide::step(&mut self.graph, streams, coeffs, write, &reads)?;
-        Ok((write.map(|w| w.new_streams), reads.iter().map(|r| r.out).collect()))
+        let p0 = step.reads[0];
+        let norm0 = self.weight(&p0.norm_name(), DType::BF16, &[d])?;
+        let base0 = p0.tensor_name();
+        let quant0 = self.taps != Taps::All
+            && !last
+            && matches!(p0, ReadPoint::Attention(b) if b < self.cfg.blocks.len() && self.cfg.blocks[b].mixer == Mixer::Gdp);
+        let (r0_out, step_r0) = if quant0 {
+            let f8 = self.graph.internal(&format!("{base0}.f8"), DType::F8E4M3, &[self.tokens, d as u64])?;
+            let sc = self.graph.internal(&format!("{base0}.s"), DType::F32, &[self.tokens])?;
+            (wide::ReadOut::Fp8 { values: f8, scales: sc }, StepRead0::Fp8(f8, sc))
+        } else {
+            let bf = self.rows(&base0, d, last)?;
+            (wide::ReadOut::Bf16(bf), StepRead0::Bf16(bf))
+        };
+        let read0 = wide::Read0 { norm: norm0, eps: self.cfg.norm_eps, out: r0_out };
+        let read1 = match step.reads.get(1) {
+            Some(&p1) => {
+                let norm = self.weight(&p1.norm_name(), DType::BF16, &[d])?;
+                let out = self.rows(&p1.tensor_name(), d, last)?;
+                Some(wide::Read { norm, eps: self.cfg.norm_eps, out })
+            }
+            None => None,
+        };
+        wide::step_quant(&mut self.graph, streams, coeffs, write, read0, read1)?;
+        Ok((write.map(|w| w.new_streams), step_r0, read1.map(|r| r.out)))
     }
 
     /// The GDP mixer of block `b` on its normed input `xn`.
-    fn gdp(&mut self, b: usize, xn: TensorId) -> Result<TensorId> {
+    fn gdp(&mut self, b: usize, xn: StepRead0) -> Result<TensorId> {
         let g = self.cfg.gdp;
         let d = self.cfg.dim;
-        let (proj_w, conv_w) = (g.proj_channels(), g.conv_channels());
+        let (proj_w, conv_w) = (g.proj_channels().next_multiple_of(128), g.conv_channels());
         let w = format!("b{b}.gdp");
-        let weight = self.weight(&format!("{w}.proj"), DType::BF16, &[proj_w, d])?;
-        let proj = self.rows(&format!("block.{b}.gdp.proj"), proj_w, false)?;
-        self.graph.gemm(xn, weight, proj, false, true)?;
+        let (xn_f8, s_xn) = match xn {
+            StepRead0::Fp8(f8, sc) => (f8, sc),
+            StepRead0::Bf16(bf) => self.quant_fp8(bf, d, &format!("block.{b}.gdp.xn"))?,
+        };
+        let proj = self.gemm_fp8_bf16(
+            xn_f8,
+            s_xn,
+            &format!("{w}.proj"),
+            &format!("block.{b}.gdp.proj"),
+            proj_w,
+            d,
+            &format!("block.{b}.gdp.proj"),
+        )?;
         let (bs, ws) = (self.shape.sequences as u64, self.shape.window as u64);
         let proj3 = self.graph.internal(&format!("block.{b}.gdp.proj3"), DType::BF16, &[bs, ws, proj_w as u64])?;
         self.graph.reshape(proj, proj3)?;
@@ -772,19 +857,18 @@ impl<'a> Forward<'a> {
     ) -> Result<TensorId> {
         let d = self.cfg.dim;
         let w1 = self.weight(&format!("{weights}.w1"), DType::BF16, &[f, d])?;
-        let w2 = self.weight(&format!("{weights}.w2"), DType::BF16, &[d, f])?;
         let h = self.rows(&format!("{scratch}.h"), f, false)?;
         self.graph.gemm(x, w1, h, false, true)?;
         let a = self.rows(&format!("{scratch}.act"), f, false)?;
         ffn::clamped_relu2(&mut self.graph, h, a, self.cfg.clamp_scale)?;
+        let w2 = self.weight(&format!("{weights}.w2"), DType::BF16, &[d, f])?;
         let out = self.rows(out, d, false)?;
         self.graph.gemm(a, w2, out, false, true)?;
         Ok(out)
     }
 
-    /// The routed half of the latent MoE of block `b` (moe_quant.md §3) up to the experts' first GEMM (plus
-    /// `early_chunks` of the second GEMM when hiding under `gdp.proj`).
-    fn moe_experts(&mut self, b: usize, sc: TensorId, early_chunks: u64) -> Result<Experts> {
+    /// The routed half of the latent MoE of block `b` (moe_quant.md §3) up to the experts' first GEMM.
+    fn moe_experts(&mut self, b: usize, sc: TensorId) -> Result<Experts> {
         let m = self.cfg.moe;
         let (t, d) = (self.tokens, self.cfg.dim);
         let (e, j, l, f) = (m.experts, m.experts_per_token, m.latent, m.expert_hidden);
@@ -806,68 +890,61 @@ impl<'a> Forward<'a> {
         let w2 = self.weight(&format!("{w}.w2"), DType::U8, &[e, f / 2, l])?;
         let s2 = self.weight(&format!("{w}.w2_scales"), DType::U8, &[e, f / 32, l])?;
         let fuse_norm = t < moe::MME_THRESHOLD && self.taps != Taps::All;
-        let out = self.rows(
-            &format!("{tap}.{}", if fuse_norm { "latent_normed" } else { "latent_out" }),
-            l,
-            false,
-        )?;
-        let rest = if t >= moe::MME_THRESHOLD {
+        let out = self.rows(&format!("{tap}.{}", if fuse_norm { "latent_normed" } else { "latent_out" }), l, false)?;
+        let (plan, rest) = if t >= moe::MME_THRESHOLD {
             moe::experts_mme(&mut self.graph, z, ids, weights, w1, s1, w2, s2, out, self.cfg.clamp_scale)?;
-            ExpertsRest::Norm
+            (None, ExpertsRest::Norm)
         } else {
             let act = self.graph.internal(&format!("{tap}.act"), DType::BF16, &[t, j as u64, f as u64])?;
-            moe::up(&mut self.graph, z, ids, w1, s1, act, self.cfg.clamp_scale)?;
-            let total = moe::down_chunks(f as u64);
-            let mut partials = Vec::new();
-            let mut next_chunk = 0u64;
-            if early_chunks > 0 && early_chunks <= total {
-                partials.push(moe::down_partial_slice(
-                    &mut self.graph,
-                    act,
-                    ids,
-                    w2,
-                    s2,
-                    out,
-                    0,
-                    early_chunks,
-                    total,
-                    ".0",
-                )?);
-                next_chunk = early_chunks;
-            }
-            if next_chunk == total {
-                ExpertsRest::Combine(partials)
+            let plan = if t >= 2 {
+                let p = moe::pair(&mut self.graph, ids, e, &format!("{tap}.pair_plan"))?;
+                moe::up_paired(&mut self.graph, z, p, w1, s1, act, self.cfg.clamp_scale)?;
+                Some(p)
             } else {
-                ExpertsRest::Down { act, w2, s2, total, next_chunk, partials }
-            }
+                moe::up(&mut self.graph, z, ids, w1, s1, act, self.cfg.clamp_scale)?;
+                None
+            };
+            let total = moe::down_chunks(f as u64);
+            (plan, ExpertsRest::Down { act, w2, s2, total, next_chunk: 0, partials: Vec::new() })
         };
-        Ok(Experts { ids, weights, rest, out })
+        Ok(Experts { ids, weights, plan, rest, out })
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "forwards moe_down slice tensors and chunk bounds")]
+    fn moe_down_slice(
+        &mut self,
+        act: TensorId,
+        ids: TensorId,
+        plan: Option<TensorId>,
+        w2: TensorId,
+        s2: TensorId,
+        out: TensorId,
+        s0: u64,
+        count: u64,
+        total: u64,
+        tag: &str,
+    ) -> Result<TensorId> {
+        Ok(match plan {
+            Some(p) => moe::down_partial_paired_slice(&mut self.graph, act, p, w2, s2, out, s0, count, total, tag)?,
+            None => moe::down_partial_slice(&mut self.graph, act, ids, w2, s2, out, s0, count, total, tag)?,
+        })
     }
 
     /// Emits `count` more chunks of `moe_down` in creation order right here so they overlap an enclosing MME GEMM.
     fn advance_moe_down(&mut self, x: &mut Experts, count: u64, tag: &str) -> Result<()> {
-        let ExpertsRest::Down { act, w2, s2, total, next_chunk, partials } = &mut x.rest else {
+        let ExpertsRest::Down { act, w2, s2, total, next_chunk, .. } = &x.rest else {
             return Ok(());
         };
         let take = count.min(*total - *next_chunk);
         if take == 0 {
             return Ok(());
         }
-        let partial = moe::down_partial_slice(
-            &mut self.graph,
-            *act,
-            x.ids,
-            *w2,
-            *s2,
-            x.out,
-            *next_chunk,
-            take,
-            *total,
-            tag,
-        )?;
+        let (act, w2, s2, total, s0) = (*act, *w2, *s2, *total, *next_chunk);
+        let partial = self.moe_down_slice(act, x.ids, x.plan, w2, s2, x.out, s0, take, total, tag)?;
+        let ExpertsRest::Down { next_chunk, partials, .. } = &mut x.rest else { unreachable!() };
         partials.push(partial);
         *next_chunk += take;
-        if *next_chunk == *total {
+        if *next_chunk == total {
             let done = std::mem::take(partials);
             x.rest = ExpertsRest::Combine(done);
         }
@@ -875,7 +952,7 @@ impl<'a> Forward<'a> {
     }
 
     /// Interleaves the shared expert (`w1`, `clamped_relu2`, `w2`) with the remaining chunks of `moe_down` and
-    /// `moe_combine_norm` so both `shared_ffn.h` and `shared` overlap TPC work on the MME.
+    /// `moe_combine_norm` so both `shared_ffn.w1` and `shared_ffn.w2` overlap TPC work on the MME.
     fn shared_and_routed(
         &mut self,
         b: usize,
@@ -886,7 +963,6 @@ impl<'a> Forward<'a> {
         let (d, f) = (self.cfg.dim, self.cfg.moe.expert_hidden);
         let (weights, scratch) = (format!("b{b}.moe.shared"), format!("block.{b}.moe.shared_ffn"));
         let w1 = self.weight(&format!("{weights}.w1"), DType::BF16, &[f, d])?;
-        let w2 = self.weight(&format!("{weights}.w2"), DType::BF16, &[d, f])?;
         let h = self.rows(&format!("{scratch}.h"), f, false)?;
         self.graph.gemm(fi, w1, h, false, true)?;
         if shared_h_chunks > 0 {
@@ -894,6 +970,7 @@ impl<'a> Forward<'a> {
         }
         let a = self.rows(&format!("{scratch}.act"), f, false)?;
         ffn::clamped_relu2(&mut self.graph, h, a, self.cfg.clamp_scale)?;
+        let w2 = self.weight(&format!("{weights}.w2"), DType::BF16, &[d, f])?;
         let shared = self.rows(&format!("block.{b}.moe.shared"), d, false)?;
         self.graph.gemm(a, w2, shared, false, true)?;
         let yn = self.moe_latent_out(b, x)?;
@@ -907,14 +984,14 @@ impl<'a> Forward<'a> {
         let latent_norm = self.weight(&format!("b{b}.moe.latent_norm"), DType::BF16, &[l])?;
         let fuse_norm = !matches!(x.rest, ExpertsRest::Norm) && self.taps != Taps::All;
         if fuse_norm {
-            let mut partials = match &x.rest {
+            let partials = match &x.rest {
                 ExpertsRest::Down { act, w2, s2, total, next_chunk, partials } => {
                     let mut all = partials.clone();
                     if *next_chunk < *total {
-                        all.push(moe::down_partial_slice(
-                            &mut self.graph,
+                        let tail = self.moe_down_slice(
                             *act,
                             x.ids,
+                            x.plan,
                             *w2,
                             *s2,
                             x.out,
@@ -922,22 +999,31 @@ impl<'a> Forward<'a> {
                             *total - *next_chunk,
                             *total,
                             ".c",
-                        )?);
+                        )?;
+                        all.push(tail);
                     }
                     all
                 }
                 ExpertsRest::Combine(partials) => partials.clone(),
                 ExpertsRest::Norm => unreachable!(),
             };
-            debug_assert!(!partials.is_empty());
-            if partials.len() > 3 {
-                partials.truncate(3);
-            }
-            moe::combine_norm_parts(&mut self.graph, &partials, x.ids, x.weights, latent_norm, x.out, self.cfg.norm_eps)?;
+            debug_assert!(!partials.is_empty() && partials.len() <= 3);
+            moe::combine_norm_parts(
+                &mut self.graph,
+                &partials,
+                x.ids,
+                x.weights,
+                latent_norm,
+                x.out,
+                self.cfg.norm_eps,
+            )?;
             return Ok(x.out);
         }
         match &x.rest {
-            ExpertsRest::Down { act, w2, s2, .. } => moe::down(&mut self.graph, *act, x.ids, x.weights, *w2, *s2, x.out)?,
+            ExpertsRest::Down { act, w2, s2, total, .. } => {
+                let partial = self.moe_down_slice(*act, x.ids, x.plan, *w2, *s2, x.out, 0, *total, *total, "")?;
+                moe::combine(&mut self.graph, partial, x.ids, x.weights, x.out)?;
+            }
             ExpertsRest::Combine(partials) => moe::combine(&mut self.graph, partials[0], x.ids, x.weights, x.out)?,
             ExpertsRest::Norm => {}
         }

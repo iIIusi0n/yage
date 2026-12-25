@@ -6,7 +6,7 @@
 #include "common.h"
 
 #define DIM 256
-#define SPLITS 16
+#define SPLITS 12
 
 void main(tensor partial, tensor out)
 {

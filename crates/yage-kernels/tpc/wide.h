@@ -1,15 +1,25 @@
 // Wide residual step: an optional write, then one or two read + RMSNorms of each token's 3 BF16 streams, computed as
 // the reference's fused kernel does. Compiled once per variant (wide_*.c): WIDE_WRITE writes the update into the
 // streams first; WIDE_EXTRA makes the update fp32(update) + fp32(extra), not rounded (routed + shared expert);
-// WIDE_READS is 1 or 2.
-// Tensors (TPC order; H % 128 == 0, H <= 4096): streams bf16 [H, 3, T]; update bf16 [H, T] (WIDE_WRITE);
-// extra bf16 [H, T] (WIDE_EXTRA); coeffs f32 [16]: [0,3) write_s, [3,6) retention_s, [6,9) read_s, [9,12) read2_s
-// (src/wide.rs); norm bf16 [H]; norm2 bf16 [H] (WIDE_READS == 2); new_streams bf16 [H, 3, T] (WIDE_WRITE);
-// out bf16 [H, T]; out2 bf16 [H, T] (WIDE_READS == 2). Scalars: eps, then eps2 when WIDE_READS == 2. Index space: [T].
+// WIDE_READS is 1 or 2; WIDE_QUANT is 0 (BF16 out) or 1 (per-row native fp8_143 out_f8 + out_s) for read 0.
+// Tensors (TPC order; H % 128 == 0 [256 when WIDE_QUANT], H <= 4096):
+//   inputs: streams bf16 [H, 3, T]; [update bf16 [H, T]]; [extra bf16 [H, T]]; coeffs f32 [16]; norm bf16 [H];
+//           [norm2 bf16 [H]]
+//   outputs: [new_streams bf16 [H, 3, T]]; [out bf16 [H, T] | out_f8 fp8_143 [H, T], out_s f32 [T]];
+//            [out2 bf16 [H, T]]
+// Scalars: eps, then eps2 when WIDE_READS == 2. Index space: [T].
 //   new_streams: x_s = bf16(fma(update, write_s, x_s * retention_s))
 //   out: m = bf16(sum_s fma(read_s, x_s)); out = bf16(m * rsqrt(sum(m^2) / H + eps) * w)
 
+#ifndef WIDE_QUANT
+#define WIDE_QUANT 0
+#endif
+
+#if WIDE_QUANT
+#include "fp8.h"
+#else
 #include "common.h"
+#endif
 
 #define WIDE_MAX_TILES 32
 
@@ -27,7 +37,11 @@ void main(tensor streams,
 #if WIDE_WRITE
           tensor new_streams,
 #endif
+#if WIDE_QUANT
+          tensor out_f8, tensor out_s,
+#else
           tensor out,
+#endif
 #if WIDE_READS == 2
           tensor out2, float eps, float eps2)
 #else
@@ -124,15 +138,26 @@ void main(tensor streams,
         const float64 variance2 = yage_div(yage_lane_sum(squares2.v1 + squares2.v2), (float)hidden, inv_hidden);
         const float64 rstd2 = yage_rsqrt(variance2 + eps2);
 #endif
+#if WIDE_QUANT
+        bfloat128 peak_bf = 0;
+#endif
         for (int v = 0; v < tiles; ++v) {
             const int c = v << 7;
             const int5 wc = {c, 0, 0, 0, 0};
+#if !WIDE_QUANT || WIDE_READS == 2
             const int5 oc = {c, t, 0, 0, 0};
+#endif
             const float128 w = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, norm));
             float128 y = v_convert_bf16_to_f32_all_b(mixed[v]);
             y.v1 = (y.v1 * rstd) * w.v1;
             y.v2 = (y.v2 * rstd) * w.v2;
-            v_bf16_st_tnsr(oc, out, v_convert_f32_to_bf16_all_b(y));
+            const bfloat128 out_bf = v_convert_f32_to_bf16_all_b(y);
+#if WIDE_QUANT
+            mixed[v] = out_bf;
+            peak_bf = v_bf16_max_b(peak_bf, v_bf16_abs_b(out_bf));
+#else
+            v_bf16_st_tnsr(oc, out, out_bf);
+#endif
 #if WIDE_READS == 2
             const float128 w2 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, norm2));
             float128 y2 = v_convert_bf16_to_f32_all_b(mixed2[v]);
@@ -141,5 +166,29 @@ void main(tensor streams,
             v_bf16_st_tnsr(oc, out2, v_convert_f32_to_bf16_all_b(y2));
 #endif
         }
+#if WIDE_QUANT
+        {
+            const float inv_240 = 1.0f / 240.0f;
+            const float128 pf = v_convert_bf16_to_f32_all_b(peak_bf);
+            const float64 amax = yage_lane_max(v_f32_max_b(pf.v1, pf.v2));
+            const float64 row_scale = amax * inv_240;
+            const float64 safe = v_f32_sel_grt_f32_b(amax, 0.0f, amax, 1.0f);
+            const float64 inv = v_f32_sel_grt_f32_b(amax, 0.0f, v_div_f32((float64)YAGE_FP8_143_MAX, safe), 0.0f);
+            v_f32_st_tnsr_partial((int5){t, 0, 0, 0, 0}, out_s, row_scale, 0, 0);
+
+            for (int v = 0; v < tiles; v += 2) {
+                float128 a = v_convert_bf16_to_f32_all_b(mixed[v]);
+                float128 b = v_convert_bf16_to_f32_all_b(mixed[v + 1]);
+                a.v1 = v_f32_min_b(v_f32_max_b(a.v1 * inv, -YAGE_FP8_143_MAX), YAGE_FP8_143_MAX);
+                a.v2 = v_f32_min_b(v_f32_max_b(a.v2 * inv, -YAGE_FP8_143_MAX), YAGE_FP8_143_MAX);
+                b.v1 = v_f32_min_b(v_f32_max_b(b.v1 * inv, -YAGE_FP8_143_MAX), YAGE_FP8_143_MAX);
+                b.v2 = v_f32_min_b(v_f32_max_b(b.v2 * inv, -YAGE_FP8_143_MAX), YAGE_FP8_143_MAX);
+                bfloat128_pair_t pair;
+                pair.v1 = v_convert_f32_to_bf16_all_b(a);
+                pair.v2 = v_convert_f32_to_bf16_all_b(b);
+                v_f8_st_tnsr((int5){v << 7, t, 0, 0, 0}, out_f8, v_convert_bf16_to_f8_all_b(pair));
+            }
+        }
+#endif
     }
 }

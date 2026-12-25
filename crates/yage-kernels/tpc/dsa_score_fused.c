@@ -232,7 +232,23 @@ void main(tensor iq_f8, tensor w_eff, tensor index_cache, tensor index_scales, t
         const yage_topk_meta meta = yage_vlm_topk_meta(hi_vlm, lo_vlm, pairs, top_k);
         int64 ties_before = 0;
         if (slices == 1) {
-            for (int pv = 0; pv < pairs; ++pv) {
+            int pv = 0;
+            for (; pv + 1 < pairs; pv += 2) {
+                const ushort128 hi0 = hi_vlm[pv], lo0 = lo_vlm[pv];
+                const ushort128 hi1 = hi_vlm[pv + 1], lo1 = lo_vlm[pv + 1];
+                const uint64 k0 = yage_unpack_a(hi0, lo0);
+                const uint64 k1 = yage_unpack_b(hi0, lo0);
+                const uint64 k2 = yage_unpack_a(hi1, lo1);
+                const uint64 k3 = yage_unpack_b(hi1, lo1);
+                const yage_tie_quad sel = yage_tie_select_quad(k0, k1, k2, k3, meta, ties_before, tie_ctx);
+                ties_before = sel.ties_before;
+                const int base_row = ((pv * 2) << 6) + page_row;
+                v_i32_st_tnsr_sqz(first_out, out_a, 0, as_int64(lane_id) + base_row, 0, sel.lanes0);
+                v_i32_st_tnsr_sqz(first_out, out_a, 0, as_int64(lane_id) + (base_row + 64), 0, sel.lanes1);
+                v_i32_st_tnsr_sqz(first_out, out_a, 0, as_int64(lane_id) + (base_row + 128), 0, sel.lanes2);
+                v_i32_st_tnsr_sqz(first_out, out_a, 0, as_int64(lane_id) + (base_row + 192), 0, sel.lanes3);
+            }
+            for (; pv < pairs; ++pv) {
                 const ushort128 hi = hi_vlm[pv];
                 const ushort128 lo = lo_vlm[pv];
                 const uint64 ka = yage_unpack_a(hi, lo);
@@ -247,7 +263,27 @@ void main(tensor iq_f8, tensor w_eff, tensor index_cache, tensor index_scales, t
             const int5 cc = {t, 0, 0, 0, 0};
             s_i32_st_tnsr_s(cc, out_b, top_k);
         } else {
-            for (int pv = 0; pv < pairs; ++pv) {
+            int pv = 0;
+            for (; pv + 1 < pairs; pv += 2) {
+                const ushort128 hi0 = hi_vlm[pv], lo0 = lo_vlm[pv];
+                const ushort128 hi1 = hi_vlm[pv + 1], lo1 = lo_vlm[pv + 1];
+                const uint64 k0 = yage_unpack_a(hi0, lo0);
+                const uint64 k1 = yage_unpack_b(hi0, lo0);
+                const uint64 k2 = yage_unpack_a(hi1, lo1);
+                const uint64 k3 = yage_unpack_b(hi1, lo1);
+                const yage_tie_quad sel = yage_tie_select_quad(k0, k1, k2, k3, meta, ties_before, tie_ctx);
+                ties_before = sel.ties_before;
+                const int base_row = ((pv * 2) << 6) + page_row;
+                v_i32_st_tnsr_sqz(first_out, out_a, 0, as_int64(k0), 0, sel.lanes0);
+                v_i32_st_tnsr_sqz(first_out, out_b, 1, as_int64(lane_id) + base_row, 0, sel.lanes0);
+                v_i32_st_tnsr_sqz(first_out, out_a, 0, as_int64(k1), 0, sel.lanes1);
+                v_i32_st_tnsr_sqz(first_out, out_b, 1, as_int64(lane_id) + (base_row + 64), 0, sel.lanes1);
+                v_i32_st_tnsr_sqz(first_out, out_a, 0, as_int64(k2), 0, sel.lanes2);
+                v_i32_st_tnsr_sqz(first_out, out_b, 1, as_int64(lane_id) + (base_row + 128), 0, sel.lanes2);
+                v_i32_st_tnsr_sqz(first_out, out_a, 0, as_int64(k3), 0, sel.lanes3);
+                v_i32_st_tnsr_sqz(first_out, out_b, 1, as_int64(lane_id) + (base_row + 192), 0, sel.lanes3);
+            }
+            for (; pv < pairs; ++pv) {
                 const ushort128 hi = hi_vlm[pv];
                 const ushort128 lo = lo_vlm[pv];
                 const uint64 ka = yage_unpack_a(hi, lo);

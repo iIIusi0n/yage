@@ -16,30 +16,56 @@
 #include "common.h"
 #include "silu.h"
 
-// The convolution rounds directly to BF16. Approximate exp(-x) on a reduced interval
-// with a degree-seven polynomial, then use three Newton steps for the reciprocal.
-// This can change the rounded result by one BF16 ULP. Gates retain the FP32 sigmoid.
-static inline float64 conv_silu(float64 x)
+// Two-way interleaved conv_silu with even/odd polynomial split (4 independent MAC chains: hides MAC latency).
+static inline float128 conv_silu2(float128 a)
 {
-    const float64 z = v_f32_max_b(v_f32_min_b(-x, 92.0f), -18.0f);
-    const float64 rint = v_f32_mac_b(z, 1.4426950408889634f, 12582912.0f);
-    const float64 n = rint - 12582912.0f;
-    const float64 r = v_f32_mac_b(n, -0.69314718056f, z);
-    float64 p = v_f32_mac_b(r, 1.0f / 5040, 1.0f / 720);
-    p = v_f32_mac_b(r, p, 1.0f / 120);
-    p = v_f32_mac_b(r, p, 1.0f / 24);
-    p = v_f32_mac_b(r, p, 1.0f / 6);
-    p = v_f32_mac_b(r, p, 0.5f);
-    p = v_f32_mac_b(r, p, 1.0f);
-    p = v_f32_mac_b(r, p, 1.0f);
-    // Scale numerator and denominator by 1/256 to keep the negative tail in range.
-    const float64 scale = as_float64((as_uint64(rint) + 119u) << 23);
-    const float64 d = v_f32_mac_b(scale, p, 1.0f / 256);
-    float64 inv = as_float64((int64)0x7ef311c3 - as_int64(d));
-    inv *= v_f32_mac_b(-d, inv, 2.0f);
-    inv *= v_f32_mac_b(-d, inv, 2.0f);
-    inv *= v_f32_mac_b(-d, inv, 2.0f);
-    return v_f32_sel_less_f32_b(x, -92.0f, 0.0f, (x * (1.0f / 256)) * inv);
+    const float64 x0 = a.v1, x1 = a.v2;
+    const float64 z0 = v_f32_max_b(v_f32_min_b(-x0, 92.0f), -18.0f);
+    const float64 z1 = v_f32_max_b(v_f32_min_b(-x1, 92.0f), -18.0f);
+    const float64 rint0 = v_f32_mac_b(z0, 1.4426950408889634f, 12582912.0f);
+    const float64 rint1 = v_f32_mac_b(z1, 1.4426950408889634f, 12582912.0f);
+    const float64 n0 = rint0 - 12582912.0f;
+    const float64 n1 = rint1 - 12582912.0f;
+    const float64 r0 = v_f32_mac_b(n0, -0.69314718056f, z0);
+    const float64 r1 = v_f32_mac_b(n1, -0.69314718056f, z1);
+    const float64 q0 = r0 * r0;
+    const float64 q1 = r1 * r1;
+    float64 e0 = v_f32_mac_b(q0, 1.0f / 720, 1.0f / 24);
+    float64 e1 = v_f32_mac_b(q1, 1.0f / 720, 1.0f / 24);
+    float64 o0 = v_f32_mac_b(q0, 1.0f / 5040, 1.0f / 120);
+    float64 o1 = v_f32_mac_b(q1, 1.0f / 5040, 1.0f / 120);
+    e0 = v_f32_mac_b(q0, e0, 0.5f);
+    e1 = v_f32_mac_b(q1, e1, 0.5f);
+    o0 = v_f32_mac_b(q0, o0, 1.0f / 6);
+    o1 = v_f32_mac_b(q1, o1, 1.0f / 6);
+    e0 = v_f32_mac_b(q0, e0, 1.0f);
+    e1 = v_f32_mac_b(q1, e1, 1.0f);
+    o0 = v_f32_mac_b(q0, o0, 1.0f);
+    o1 = v_f32_mac_b(q1, o1, 1.0f);
+    const float64 p0 = v_f32_mac_b(r0, o0, e0);
+    const float64 p1 = v_f32_mac_b(r1, o1, e1);
+    const float64 scale0 = as_float64((as_uint64(rint0) + 119u) << 23);
+    const float64 scale1 = as_float64((as_uint64(rint1) + 119u) << 23);
+    const float64 d0 = v_f32_mac_b(scale0, p0, 1.0f / 256);
+    const float64 d1 = v_f32_mac_b(scale1, p1, 1.0f / 256);
+    float64 inv0 = as_float64((int64)0x7ef311c3 - as_int64(d0));
+    float64 inv1 = as_float64((int64)0x7ef311c3 - as_int64(d1));
+    const float64 t0a = v_f32_mac_b(-d0, inv0, 2.0f);
+    const float64 t1a = v_f32_mac_b(-d1, inv1, 2.0f);
+    inv0 *= t0a;
+    inv1 *= t1a;
+    const float64 t0b = v_f32_mac_b(-d0, inv0, 2.0f);
+    const float64 t1b = v_f32_mac_b(-d1, inv1, 2.0f);
+    inv0 *= t0b;
+    inv1 *= t1b;
+    const float64 t0c = v_f32_mac_b(-d0, inv0, 2.0f);
+    const float64 t1c = v_f32_mac_b(-d1, inv1, 2.0f);
+    inv0 *= t0c;
+    inv1 *= t1c;
+    float128 out;
+    out.v1 = v_f32_sel_less_f32_b(x0, -92.0f, 0.0f, (x0 * (1.0f / 256)) * inv0);
+    out.v2 = v_f32_sel_less_f32_b(x1, -92.0f, 0.0f, (x1 * (1.0f / 256)) * inv1);
+    return out;
 }
 
 #define TILE 32
@@ -86,9 +112,7 @@ static inline bfloat128 conv_row(bfloat128 r0, bfloat128 r1, bfloat128 r2, bfloa
     acc = v_bf16_mac_acc32_b(r1, w1, acc, (e_no_negation) << 1);
     acc = v_bf16_mac_acc32_b(r2, w2, acc, (e_no_negation) << 1);
     acc = v_bf16_mac_acc32_b(r3, w3, acc, (e_no_negation) << 1);
-    acc.v1 = conv_silu(acc.v1);
-    acc.v2 = conv_silu(acc.v2);
-    return v_convert_f32_to_bf16_all_b(acc);
+    return v_convert_f32_to_bf16_all_b(conv_silu2(acc));
 }
 
 static inline bfloat128 load_row(tensor x, int c0, int t, int b)
@@ -97,6 +121,95 @@ static inline bfloat128 load_row(tensor x, int c0, int t, int b)
     return v_bf16_ld_tnsr_b(c, x);
 }
 
+#ifdef YAGE_CONV_DECODE
+static inline void conv_tile_decode(tensor x, tensor weight, tensor slots, tensor state, tensor out, tensor updated,
+                                    int tile, int window, int kept, int b)
+{
+    const int c0 = tile << 7;
+    int5 wc = {c0, 0, 0, 0, 0};
+    const bfloat128 w0 = v_bf16_ld_tnsr_b(wc, weight);
+    wc[1] = 1;
+    const bfloat128 w1 = v_bf16_ld_tnsr_b(wc, weight);
+    wc[1] = 2;
+    const bfloat128 w2 = v_bf16_ld_tnsr_b(wc, weight);
+    wc[1] = 3;
+    const bfloat128 w3 = v_bf16_ld_tnsr_b(wc, weight);
+
+    const int5 bc = {0, b, 0, 0, 0};
+    const int slot = s_i32_ld_g((__global__ int*)gen_addr(bc, slots));
+    const int5 fc = {1, b, 0, 0, 0};
+    const int first = s_i32_ld_g((__global__ int*)gen_addr(fc, slots));
+    int5 sc = {c0, 0, slot, 0, 0};
+    bfloat128 r0 = v_bf16_ld_tnsr_b(sc, state);
+    sc[1] = 1;
+    bfloat128 r1 = v_bf16_ld_tnsr_b(sc, state);
+    sc[1] = 2;
+    bfloat128 r2 = v_bf16_ld_tnsr_b(sc, state);
+    const bfloat128 s1 = r1, s2 = r2;
+
+    for (int t = 0; t < window; ++t) {
+        const bfloat128 r3 = load_row(x, c0, t, b);
+        const int5 oc = {c0, t, b, 0, 0};
+        v_bf16_st_tnsr(oc, out, conv_row(r0, r1, r2, r3, w0, w1, w2, w3));
+        r0 = r1;
+        r1 = r2;
+        r2 = r3;
+    }
+
+    for (int t = kept; t < window; ++t) {
+        for (int k = 0; k < 3; ++k) {
+            const int row = t - 2 + k;
+            const bfloat128 v = row >= 0 ? load_row(x, c0, row, b) : (row == -1 ? s2 : s1);
+            const int5 uc = {c0, k, first + t - kept, 0, 0};
+            v_bf16_st_tnsr(uc, updated, v);
+        }
+    }
+}
+
+void main(tensor x, tensor weight, tensor slots, tensor state, tensor a_log, tensor dt_bias, tensor out, tensor gates,
+          tensor updated, int logit_col, int snapshots, int tpcs)
+{
+    const int5 start = get_index_space_offset();
+    const int5 end = start + get_index_space_size();
+    const int window = get_dim_size(x, 1);
+    const int batch = get_dim_size(x, 2);
+    const int tiles = get_dim_size(out, 0) >> 7;
+    const int kept = window - (snapshots < window ? snapshots : window);
+    // Weighted work-list across `tpcs`: per sequence, part 0 (alpha: softplus + 2 exp) has weight 4, parts 1..2
+    // (beta sigmoids) weight 1 each, and each 128-channel conv tile weight 1. Keeps alpha isolated from full conv
+    // loads so every TPC finishes in <= 6 conv-tile equivalents at B=1..8.
+    const int seq_w = tiles + 6;
+    const int total_w = batch * seq_w;
+    for (int m = start[0]; m < end[0]; ++m) {
+        const int lo = (m * total_w) / tpcs;
+        const int hi = ((m + 1) * total_w) / tpcs;
+        if (lo >= hi) {
+            continue;
+        }
+        const int b_lo = lo / seq_w;
+        const int b_hi = (hi - 1) / seq_w;
+        for (int b = b_lo; b <= b_hi; ++b) {
+            const int base = b * seq_w;
+            const int l = lo > base ? lo - base : 0;
+            const int r = hi < base + seq_w ? hi - base : seq_w;
+            if (l == 0 && 0 < r) {
+                gates_of(x, a_log, dt_bias, gates, logit_col, 0, 0, window, b);
+            }
+            if (l <= 4 && 4 < r) {
+                gates_of(x, a_log, dt_bias, gates, logit_col, 1, 0, window, b);
+            }
+            if (l <= 5 && 5 < r) {
+                gates_of(x, a_log, dt_bias, gates, logit_col, 2, 0, window, b);
+            }
+            const int t_lo = l > 6 ? l - 6 : 0;
+            const int t_hi = r > 6 ? r - 6 : 0;
+            for (int tile = t_lo; tile < t_hi; ++tile) {
+                conv_tile_decode(x, weight, slots, state, out, updated, tile, window, kept, b);
+            }
+        }
+    }
+}
+#else
 void main(tensor x, tensor weight, tensor slots, tensor state, tensor a_log, tensor dt_bias, tensor out, tensor gates,
           tensor updated, int logit_col, int snapshots)
 {
@@ -153,7 +266,6 @@ void main(tensor x, tensor weight, tensor slots, tensor state, tensor a_log, ten
                 const bfloat128 s1 = r1, s2 = r2;
 
                 int t = t0;
-#ifndef YAGE_CONV_DECODE
                 for (; t + 3 < t1; t += 4) {
                     const bfloat128 r3 = load_row(x, c0, t, b);
                     const bfloat128 r4 = load_row(x, c0, t + 1, b);
@@ -177,14 +289,10 @@ void main(tensor x, tensor weight, tensor slots, tensor state, tensor a_log, ten
                     a2 = v_bf16_mac_acc32_b(r5, w3, a2, (e_no_negation) << 1);
                     a3 = v_bf16_mac_acc32_b(r6, w3, a3, (e_no_negation) << 1);
 
-                    a0.v1 = conv_silu(a0.v1);
-                    a0.v2 = conv_silu(a0.v2);
-                    a1.v1 = conv_silu(a1.v1);
-                    a1.v2 = conv_silu(a1.v2);
-                    a2.v1 = conv_silu(a2.v1);
-                    a2.v2 = conv_silu(a2.v2);
-                    a3.v1 = conv_silu(a3.v1);
-                    a3.v2 = conv_silu(a3.v2);
+                    a0 = conv_silu2(a0);
+                    a1 = conv_silu2(a1);
+                    a2 = conv_silu2(a2);
+                    a3 = conv_silu2(a3);
 
                     v_bf16_st_tnsr((int5){c0, t, b, 0, 0}, out, v_convert_f32_to_bf16_all_b(a0));
                     v_bf16_st_tnsr((int5){c0, t + 1, b, 0, 0}, out, v_convert_f32_to_bf16_all_b(a1));
@@ -194,7 +302,6 @@ void main(tensor x, tensor weight, tensor slots, tensor state, tensor a_log, ten
                     r1 = r5;
                     r2 = r6;
                 }
-#endif
                 for (; t < t1; ++t) {
                     const bfloat128 r3 = load_row(x, c0, t, b);
                     const int5 oc = {c0, t, b, 0, 0};
@@ -219,3 +326,4 @@ void main(tensor x, tensor weight, tensor slots, tensor state, tensor a_log, ten
         }
     }
 }
+#endif

@@ -26,22 +26,20 @@ void main(tensor x, tensor seqs, tensor values_in, tensor scales_in, tensor valu
         for (int c = start[0]; c < end[0]; ++c) {
             const int5 ac = {c << 8, t, 0, 0, 0};
             const float128 va = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(ac, x));
-            const yage_fp8_scale sa = yage_fp8_group_scale(va);
-            const yage_e4m3_lanes a = yage_e4m3_quantize(va, sa);
-            yage_e4m3_lanes b;
+            const yage_fp8_scale sa = yage_fp8_143_group_scale(va);
+            const bfloat128 a = yage_fp8_143_quant(va, sa);
             const int5 vc = {c << 8, row, 0, 0, 0};
             const int5 sc = {2 * c, row, 0, 0, 0};
             v_f32_st_tnsr_partial(sc, scales, sa.scale, 0, 0);
             if (narrow) {
-                b.lowered = yage_bf16_upper_half(a.lowered);
-                b.flags = yage_bf16_upper_half(a.flags);
-                v_u8_st_tnsr_partial(vc, values, yage_e4m3_pack(a, b), 127, 0);
+                const bfloat128 b = yage_bf16_upper_half(a);
+                v_u8_st_tnsr_partial(vc, values, yage_fp8_143_pack(a, b), 127, 0);
             } else {
                 const int5 bc = {(c << 8) + 128, t, 0, 0, 0};
                 const float128 vb = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(bc, x));
-                const yage_fp8_scale sb = yage_fp8_group_scale(vb);
-                b = yage_e4m3_quantize(vb, sb);
-                v_u8_st_tnsr(vc, values, yage_e4m3_pack(a, b));
+                const yage_fp8_scale sb = yage_fp8_143_group_scale(vb);
+                const bfloat128 b = yage_fp8_143_quant(vb, sb);
+                v_u8_st_tnsr(vc, values, yage_fp8_143_pack(a, b));
                 const int5 sc_b = {2 * c + 1, row, 0, 0, 0};
                 v_f32_st_tnsr_partial(sc_b, scales, sb.scale, 0, 0);
             }

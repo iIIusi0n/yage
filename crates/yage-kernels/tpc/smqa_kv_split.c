@@ -16,14 +16,14 @@ void main(tensor values, tensor scales, tensor seqs, tensor k_out, tensor v_out)
         const float64 sc = yage_fp8_scales(scales, 0, row);
 
         const int5 kc = {0, row, 0, 0, 0};
-        const bfloat128_pair_t k = yage_e4m3_unpack(v_u8_ld_tnsr_b(kc, values));
+        const bfloat128_pair_t k = yage_fp8_143_unpack(v_u8_ld_tnsr_b(kc, values));
         const int5 ok0 = {0, r, 0, 0, 0};
         const int5 ok1 = {128, r, 0, 0, 0};
         v_bf16_st_tnsr(ok0, k_out, k.v1 * yage_fp8_splat(sc, 0));
         v_bf16_st_tnsr(ok1, k_out, k.v2 * yage_fp8_splat(sc, 1));
 
         const int5 vc = {256, row, 0, 0, 0};
-        const bfloat128_pair_t v = yage_e4m3_unpack(v_u8_ld_tnsr_b(vc, values));
+        const bfloat128_pair_t v = yage_fp8_143_unpack(v_u8_ld_tnsr_b(vc, values));
         const int5 ov0 = {0, r, 0, 0, 0};
         const int5 ov1 = {128, r, 0, 0, 0};
         v_bf16_st_tnsr(ov0, v_out, v.v1 * yage_fp8_splat(sc, 2));

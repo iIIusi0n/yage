@@ -97,7 +97,23 @@ void main(tensor in_keys, tensor in_rows, tensor seqs, tensor out_a, tensor out_
                 const int s = g * width + k;
                 const int m = log2_unrev > 0 ? yage_bit_rev(s, log2_unrev) : s;
                 const int slot = t * in_s + m;
-                for (int p = 0; p < k_pairs; ++p) {
+                int p = 0;
+                for (; p + 1 < k_pairs; p += 2) {
+                    const ushort128 hi0 = hi_vlm[k * k_pairs + p], lo0 = lo_vlm[k * k_pairs + p];
+                    const ushort128 hi1 = hi_vlm[k * k_pairs + p + 1], lo1 = lo_vlm[k * k_pairs + p + 1];
+                    const uint64 k0 = yage_unpack_a(hi0, lo0);
+                    const uint64 k1 = yage_unpack_b(hi0, lo0);
+                    const uint64 k2 = yage_unpack_a(hi1, lo1);
+                    const uint64 k3 = yage_unpack_b(hi1, lo1);
+                    const yage_tie_quad sel = yage_tie_select_quad(k0, k1, k2, k3, meta, ties_before, tie_ctx);
+                    ties_before = sel.ties_before;
+                    const int col = (p * 2) << 6;
+                    v_i32_st_tnsr_sqz(first_out, out_a, 0, v_i32_ld_tnsr_b((int5){col, slot, 0, 0, 0}, in_rows), 0, sel.lanes0);
+                    v_i32_st_tnsr_sqz(first_out, out_a, 0, v_i32_ld_tnsr_b((int5){col + 64, slot, 0, 0, 0}, in_rows), 0, sel.lanes1);
+                    v_i32_st_tnsr_sqz(first_out, out_a, 0, v_i32_ld_tnsr_b((int5){col + 128, slot, 0, 0, 0}, in_rows), 0, sel.lanes2);
+                    v_i32_st_tnsr_sqz(first_out, out_a, 0, v_i32_ld_tnsr_b((int5){col + 192, slot, 0, 0, 0}, in_rows), 0, sel.lanes3);
+                }
+                for (; p < k_pairs; ++p) {
                     const ushort128 hi = hi_vlm[k * k_pairs + p];
                     const ushort128 lo = lo_vlm[k * k_pairs + p];
                     const uint64 ka = yage_unpack_a(hi, lo);
@@ -117,7 +133,27 @@ void main(tensor in_keys, tensor in_rows, tensor seqs, tensor out_a, tensor out_
                 const int s = g * width + k;
                 const int m = log2_unrev > 0 ? yage_bit_rev(s, log2_unrev) : s;
                 const int slot = t * in_s + m;
-                for (int p = 0; p < k_pairs; ++p) {
+                int p = 0;
+                for (; p + 1 < k_pairs; p += 2) {
+                    const ushort128 hi0 = hi_vlm[k * k_pairs + p], lo0 = lo_vlm[k * k_pairs + p];
+                    const ushort128 hi1 = hi_vlm[k * k_pairs + p + 1], lo1 = lo_vlm[k * k_pairs + p + 1];
+                    const uint64 k0 = yage_unpack_a(hi0, lo0);
+                    const uint64 k1 = yage_unpack_b(hi0, lo0);
+                    const uint64 k2 = yage_unpack_a(hi1, lo1);
+                    const uint64 k3 = yage_unpack_b(hi1, lo1);
+                    const yage_tie_quad sel = yage_tie_select_quad(k0, k1, k2, k3, meta, ties_before, tie_ctx);
+                    ties_before = sel.ties_before;
+                    const int col = (p * 2) << 6;
+                    v_i32_st_tnsr_sqz(first_out, out_a, 0, as_int64(k0), 0, sel.lanes0);
+                    v_i32_st_tnsr_sqz(first_out, out_b, 1, v_i32_ld_tnsr_b((int5){col, slot, 0, 0, 0}, in_rows), 0, sel.lanes0);
+                    v_i32_st_tnsr_sqz(first_out, out_a, 0, as_int64(k1), 0, sel.lanes1);
+                    v_i32_st_tnsr_sqz(first_out, out_b, 1, v_i32_ld_tnsr_b((int5){col + 64, slot, 0, 0, 0}, in_rows), 0, sel.lanes1);
+                    v_i32_st_tnsr_sqz(first_out, out_a, 0, as_int64(k2), 0, sel.lanes2);
+                    v_i32_st_tnsr_sqz(first_out, out_b, 1, v_i32_ld_tnsr_b((int5){col + 128, slot, 0, 0, 0}, in_rows), 0, sel.lanes2);
+                    v_i32_st_tnsr_sqz(first_out, out_a, 0, as_int64(k3), 0, sel.lanes3);
+                    v_i32_st_tnsr_sqz(first_out, out_b, 1, v_i32_ld_tnsr_b((int5){col + 192, slot, 0, 0, 0}, in_rows), 0, sel.lanes3);
+                }
+                for (; p < k_pairs; ++p) {
                     const ushort128 hi = hi_vlm[k * k_pairs + p];
                     const ushort128 lo = lo_vlm[k * k_pairs + p];
                     const uint64 ka = yage_unpack_a(hi, lo);

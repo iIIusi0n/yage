@@ -18,6 +18,9 @@ use crate::weights::{
 };
 use crate::{Error, Result};
 
+/// Load-time SmoothQuant exponent balancing RMSNorm `gamma` outliers against `gdp.proj` column peaks.
+const SMOOTH_ALPHA: f32 = 0.5;
+
 /// A `seqs` input of [`SEQS_ROOM`] holding one sequence at position 0 in pages 0, 1, ... (any step of one sequence).
 fn first_seqs() -> Vec<i32> {
     let mut seqs: Vec<i32> = seqs_row(0, 0..MAX_CONTEXT / PAGE_ROWS).collect();
@@ -61,6 +64,10 @@ pub fn load_blocks(
             resident.upload(transfer, stream, name, &coeffs)?;
         }
         for (point, r) in step.reads.iter().zip(&readers) {
+            // GDP attention norms are smoothed against `gdp.proj` and uploaded alongside it below.
+            if matches!(*point, ReadPoint::Attention(b) if blocks.contains(&b) && cfg.blocks[b].mixer == Mixer::Gdp) {
+                continue;
+            }
             let name = point.norm_name();
             if norms.insert(name.clone()) && resident.get(&name).is_none() {
                 resident.upload(transfer, stream, name, &r.norm)?;
@@ -72,11 +79,25 @@ pub fn load_blocks(
         let block = &cfg.blocks[b];
         let t = tensors(b);
         match block.mixer {
-            Mixer::Gdp if resident.get(&format!("b{b}.gdp.proj")).is_none() => {
-                let w = GdpWeights::load(cfg, &t)?;
+            Mixer::Gdp if resident.get(&format!("b{b}.gdp.proj.fp8")).is_none() => {
+                let mut w = GdpWeights::load(cfg, &t)?;
                 let g = cfg.gdp;
                 let p = format!("b{b}.gdp");
-                resident.upload(transfer, stream, format!("{p}.proj"), &w.proj)?;
+                let proj_pad = g.proj_channels().next_multiple_of(128);
+                w.proj.resize(proj_pad * cfg.dim, bf16::ZERO);
+                let gamma = Reader::attention(&t)?.norm;
+                let (gamma_eff, s_eff) = compute_smooth(&gamma, &w.proj, proj_pad, cfg.dim, SMOOTH_ALPHA);
+                resident.upload(transfer, stream, ReadPoint::Attention(b).norm_name(), &gamma_eff)?;
+                upload_fp8_scaled(
+                    transfer,
+                    stream,
+                    resident,
+                    &format!("{p}.proj"),
+                    &w.proj,
+                    &s_eff,
+                    proj_pad,
+                    cfg.dim,
+                )?;
                 resident.upload(transfer, stream, format!("{p}.conv"), &w.conv)?;
                 resident.upload(transfer, stream, format!("{p}.a_log"), &w.a_log)?;
                 resident.upload(transfer, stream, format!("{p}.dt_bias"), &w.dt_bias)?;
@@ -90,7 +111,7 @@ pub fn load_blocks(
             }
             Mixer::Gdp => {}
             Mixer::SparseMqa if resident.get(&format!("b{b}.smqa.wq")).is_none() => {
-                upload_sparse_mqa(&t, b, transfer, stream, resident)?;
+                upload_sparse_mqa(cfg, &t, b, transfer, stream, resident)?;
             }
             Mixer::SparseMqa => {}
         }
@@ -114,6 +135,14 @@ pub fn load_blocks(
     }
     if resident.get("seqs").is_none() {
         resident.upload(transfer, stream, "seqs", &first_seqs())?;
+    }
+    if resident.get("sample.params").is_none() {
+        resident.upload(
+            transfer,
+            stream,
+            "sample.params",
+            &vec![0f32; MAX_STEP_SEQUENCES * yage_kernels::sample::SAMPLE_PARAMS_COLS],
+        )?;
     }
     Ok(())
 }
@@ -165,7 +194,7 @@ pub fn load_mtp(
         for (point, sub) in norms {
             resident.upload(transfer, stream, point.norm_name(), &t.bf16(sub)?)?;
         }
-        upload_sparse_mqa(&t, b, transfer, stream, resident)?;
+        upload_sparse_mqa(cfg, &t, b, transfer, stream, resident)?;
         upload_moe(cfg, &t, b, transfer, stream, resident)?;
         resident.upload(transfer, stream, "mtp.seqs", &first_seqs())?;
     }
@@ -173,6 +202,7 @@ pub fn load_mtp(
 }
 
 fn upload_sparse_mqa(
+    _cfg: &Config,
     t: &BlockTensors<'_>,
     b: usize,
     transfer: &mut Transfer,
@@ -182,11 +212,11 @@ fn upload_sparse_mqa(
     let w = SparseMqaWeights::load(t)?;
     let p = format!("b{b}.smqa");
     resident.upload(transfer, stream, format!("{p}.wq"), &w.wq)?;
-    resident.upload(transfer, stream, format!("{p}.wkv_idx"), &w.wkv_idx)?;
     resident.upload(transfer, stream, format!("{p}.wo"), &w.wo)?;
+    resident.upload(transfer, stream, format!("{p}.wq_b"), &w.wq_b)?;
+    resident.upload(transfer, stream, format!("{p}.wkv_idx"), &w.wkv_idx)?;
     resident.upload(transfer, stream, format!("{p}.q_norm.w"), &w.q_norm.0)?;
     resident.upload(transfer, stream, format!("{p}.q_norm.b"), &w.q_norm.1)?;
-    resident.upload(transfer, stream, format!("{p}.wq_b"), &w.wq_b)?;
     resident.upload(transfer, stream, format!("{p}.k_norm.w"), &w.k_norm.0)?;
     resident.upload(transfer, stream, format!("{p}.k_norm.b"), &w.k_norm.1)?;
     Ok(())
@@ -316,7 +346,7 @@ pub fn reset_sequence(
     Ok(())
 }
 
-/// Uploads the token embedding (`embed`) and the output head (`lm_head`), each `[V, D]` BF16.
+/// Uploads the token embedding (`embed`, `[V, D]` BF16) and the output head (`lm_head`, `[V, D]` BF16).
 pub fn load_head(ckpt: &Checkpoint, transfer: &mut Transfer, stream: &Stream, resident: &mut Resident) -> Result<()> {
     for (name, tensor) in [("embed", "tok_embeddings.weight"), ("lm_head", "output.weight")] {
         if resident.get(name).is_none() {
@@ -324,7 +354,117 @@ pub fn load_head(ckpt: &Checkpoint, transfer: &mut Transfer, stream: &Stream, re
             resident.upload(transfer, stream, name, &rows)?;
         }
     }
+    if resident.get("sample.params").is_none() {
+        resident.upload(
+            transfer,
+            stream,
+            "sample.params",
+            &vec![0f32; MAX_STEP_SEQUENCES * yage_kernels::sample::SAMPLE_PARAMS_COLS],
+        )?;
+    }
     Ok(())
+}
+
+/// Computes load-time SmoothQuant factors balancing RMSNorm `gamma` outliers against input-channel weight peaks:
+/// `gamma_eff[c] = bf16(gamma[c] / s[c])`, `s_eff[c] = gamma[c] / gamma_eff[c]` (exact in F32 so
+/// `gamma_eff[c] * (W[r, c] * s_eff[c]) == gamma[c] * W[r, c]` with zero runtime overhead).
+fn compute_smooth(gamma: &[bf16], w: &[bf16], n: usize, k: usize, alpha: f32) -> (Vec<bf16>, Vec<f32>) {
+    assert_eq!(gamma.len(), k);
+    assert_eq!(w.len(), n * k);
+    let mut w_max = vec![0.0f32; k];
+    for row in w.chunks_exact(k) {
+        for (m, &v) in w_max.iter_mut().zip(row) {
+            let a = v.to_f32().abs();
+            if a > *m {
+                *m = a;
+            }
+        }
+    }
+    let mut s = vec![1.0f32; k];
+    for c in 0..k {
+        let g = gamma[c].to_f32().abs();
+        let wm = w_max[c];
+        if g > 1e-4 && wm > 1e-5 {
+            s[c] = (g.powf(alpha) / wm.powf(1.0 - alpha)).clamp(0.1, 10.0);
+        }
+    }
+    let mean_log = s.iter().map(|v| v.ln()).sum::<f32>() / k as f32;
+    let norm_f = (-mean_log).exp();
+    for v in &mut s {
+        *v *= norm_f;
+    }
+    let mut gamma_eff = vec![bf16::ZERO; k];
+    let mut s_eff = vec![1.0f32; k];
+    for c in 0..k {
+        let gf = gamma[c].to_f32();
+        if gf == 0.0 {
+            continue;
+        }
+        let ge = bf16::from_f32(gf / s[c]);
+        if ge.to_f32() == 0.0 {
+            gamma_eff[c] = gamma[c];
+        } else {
+            gamma_eff[c] = ge;
+            s_eff[c] = gf / ge.to_f32();
+        }
+    }
+    (gamma_eff, s_eff)
+}
+
+#[expect(clippy::too_many_arguments, reason = "explicit scale vector and dimensions")]
+fn upload_fp8_scaled(
+    transfer: &mut Transfer,
+    stream: &Stream,
+    resident: &mut Resident,
+    name: &str,
+    rows: &[bf16],
+    col_scale: &[f32],
+    n: usize,
+    k: usize,
+) -> Result<()> {
+    let (w8, scales) = pack_per_channel_fp8(rows, col_scale, n, k);
+    resident.upload(transfer, stream, format!("{name}.fp8"), &w8)?;
+    resident.upload(transfer, stream, format!("{name}.scales"), &scales)?;
+    Ok(())
+}
+
+/// Per-output-channel native `fp8_143` packing in device byte order along `K` (`K % 256 == 0`) with SmoothQuant
+/// column scales `col_scale` (`scale[r] = max_k(|W[r, k] * col_scale[k]|) / 240`), parallelized across 8 threads.
+fn pack_per_channel_fp8(rows: &[bf16], col_scale: &[f32], n: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
+    assert_eq!(rows.len(), n * k);
+    assert_eq!(col_scale.len(), k);
+    assert!(k.is_multiple_of(256));
+    let mut packed = vec![0u8; n * k];
+    let mut scales = vec![0f32; n];
+    let threads = if n >= 256 { 8 } else { 1 };
+    let per = n.div_ceil(threads);
+    std::thread::scope(|scope| {
+        for ((src, dst), sc) in rows.chunks(per * k).zip(packed.chunks_mut(per * k)).zip(scales.chunks_mut(per)) {
+            scope.spawn(move || {
+                for ((row, out), s_out) in src.chunks_exact(k).zip(dst.chunks_exact_mut(k)).zip(sc.iter_mut()) {
+                    let peak = row.iter().zip(col_scale).fold(0.0f32, |m, (x, &s)| m.max((x.to_f32() * s).abs()));
+                    if peak == 0.0 {
+                        continue;
+                    }
+                    let (scale, inv) = (peak / 240.0, 240.0 / peak);
+                    *s_out = scale;
+                    for ((blk, cblk), o) in row
+                        .as_chunks::<256>()
+                        .0
+                        .iter()
+                        .zip(col_scale.as_chunks::<256>().0.iter())
+                        .zip(out.as_chunks_mut::<256>().0.iter_mut())
+                    {
+                        for i in 0..128 {
+                            o[2 * i] = draft_byte(blk[i].to_f32() * cblk[i] * inv);
+                            o[2 * i + 1] = draft_byte(blk[128 + i].to_f32() * cblk[128 + i] * inv);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (packed, scales)
 }
 
 /// Native fp8_143, RNE. Normal numbers drop 20 mantissa bits, subnormals round in units of 2^-9.
@@ -374,6 +514,35 @@ mod tests {
         for (j, &byte) in packed.iter().enumerate() {
             let x = row[smqa::cache_element_at(j, row.len())].to_f32();
             assert_eq!(smqa::e4m3_value(byte), smqa::fp8_143(x * scale.recip()));
+        }
+    }
+
+    #[test]
+    fn per_channel_fp8_packs_device_order_and_scales() {
+        let (n, k) = (4usize, 512usize);
+        let rows: Vec<_> = (0..n)
+            .flat_map(|r| {
+                let amp = if r == 2 { 0.0 } else { (r + 1) as f32 * 3.5 };
+                (0..k).map(move |c| bf16::from_f32(amp * ((c as f32 / k as f32) * 2.0 - 1.0)))
+            })
+            .collect();
+        let col_scale: Vec<f32> = (0..k).map(|c| 0.5 + (c % 17) as f32 * 0.125).collect();
+        let (packed, scales) = pack_per_channel_fp8(&rows, &col_scale, n, k);
+        for r in 0..n {
+            let row = &rows[r * k..(r + 1) * k];
+            let out = &packed[r * k..(r + 1) * k];
+            let s = scales[r];
+            if r == 2 {
+                assert_eq!(s, 0.0);
+                assert!(out.iter().all(|&b| b == 0));
+                continue;
+            }
+            for (j, &byte) in out.iter().enumerate() {
+                let idx = smqa::cache_element_at(j, k);
+                let orig = row[idx].to_f32() * col_scale[idx];
+                let got = smqa::e4m3_value(byte) * s;
+                assert!((got - orig).abs() <= orig.abs() * 0.08 + 1e-4, "r={r} j={j}: {got} vs {orig}");
+            }
         }
     }
 }

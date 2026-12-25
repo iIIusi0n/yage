@@ -120,8 +120,7 @@ pub fn reference(x: &[bf16], w: &[bf16], eps: f32) -> Vec<bf16> {
 fn instantiate_layer_norm(node: &Node<'_>) -> Result<Instance, Refusal> {
     use api::TensorDataType as T;
     node.expect(&[T::DATA_BF16, T::DATA_BF16, T::DATA_BF16], &[T::DATA_BF16])?;
-    let [eps, col_offset]: [u32; 2] =
-        node.params().ok_or_else(|| Refusal::params("expected eps and col_offset"))?;
+    let [eps, col_offset]: [u32; 2] = node.params().ok_or_else(|| Refusal::params("expected eps and col_offset"))?;
     let x = node.inputs[0].sizes();
     let &[in_width, tokens] = x else { return Err(Refusal::shape("x must be [T, W]")) };
     let out = node.outputs[0].sizes();

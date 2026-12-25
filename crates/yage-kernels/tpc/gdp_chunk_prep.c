@@ -67,42 +67,92 @@ static inline float64 fold_dual_groups(float64 x)
         j = wrap_ ? 0 : j + 1;                                                                                         \
     } while (0)
 
-// Step 4m + N of the chunk: kn, kb and vb, and a zero query row (the queries are written after the keys).
-#define KEY_STEP(N)                                                                                                    \
+// Steps 4m .. 4m + 3 of the chunk, interleaved by phase across all 4 steps so every convert/mul hides latency.
+#define KEY_STEP4()                                                                                                    \
     do {                                                                                                               \
-        const int5 oc_ = {0, 4 * m + (N), c, h, 0};                                                                    \
-        const int5 bc_ = {beta_base + j, t, 0, 0, 0};                                                                  \
-        const int5 vc_ = {v_base + j * DV, t, 0, 0, 0};                                                                \
-        const float64 inv_ = FACTOR(inv_m, N);                                                                         \
-        const float64 eg_ = FACTOR(eg_m, N);                                                                           \
-        const float64 beta_ = v_f32_ld_g(gen_addr(bc_, gates));                                                        \
-        float128 kf_ = v_convert_bf16_to_f32_all_b(k_rows[4 * m + (N)]);                                               \
-        kf_.v1 *= inv_;                                                                                                \
-        kf_.v2 *= inv_;                                                                                                \
-        const bfloat128 kn_ = v_convert_f32_to_bf16_all_b(kf_);                                                        \
-        v_bf16_st_tnsr(oc_, kn, kn_);                                                                                  \
-        float128 kr_ = v_convert_bf16_to_f32_all_b(kn_);                                                               \
-        kr_.v1 = (kr_.v1 * beta_) * eg_;                                                                               \
-        kr_.v2 = (kr_.v2 * beta_) * eg_;                                                                               \
-        v_bf16_st_tnsr(oc_, kb, v_convert_f32_to_bf16_all_b(kr_));                                                     \
-        float128 vf_ = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(vc_, qkv));                                        \
-        vf_.v1 *= beta_;                                                                                               \
-        vf_.v2 *= beta_;                                                                                               \
-        v_bf16_st_tnsr_partial(oc_, vb, v_convert_f32_to_bf16_all_b(vf_), 63, 0);                                      \
-        v_bf16_st_tnsr(oc_, qn, zero);                                                                                 \
-        NEXT_STEP();                                                                                                   \
+        const int t0_ = t, j0_ = j; NEXT_STEP();                                                                       \
+        const int t1_ = t, j1_ = j; NEXT_STEP();                                                                       \
+        const int t2_ = t, j2_ = j; NEXT_STEP();                                                                       \
+        const int t3_ = t, j3_ = j; NEXT_STEP();                                                                       \
+        const float64 inv0_ = FACTOR(inv_m, 0);                                                                        \
+        const float64 inv1_ = FACTOR(inv_m, 1);                                                                        \
+        const float64 inv2_ = FACTOR(inv_m, 2);                                                                        \
+        const float64 inv3_ = FACTOR(inv_m, 3);                                                                        \
+        const float64 beta0_ = v_f32_ld_g(gen_addr((int5){beta_base + j0_, t0_, 0, 0, 0}, gates));                     \
+        const float64 beta1_ = v_f32_ld_g(gen_addr((int5){beta_base + j1_, t1_, 0, 0, 0}, gates));                     \
+        const float64 beta2_ = v_f32_ld_g(gen_addr((int5){beta_base + j2_, t2_, 0, 0, 0}, gates));                     \
+        const float64 beta3_ = v_f32_ld_g(gen_addr((int5){beta_base + j3_, t3_, 0, 0, 0}, gates));                     \
+        float128 kf0_ = v_convert_bf16_to_f32_all_b(k_rows[4 * m + 0]);                                                \
+        float128 kf1_ = v_convert_bf16_to_f32_all_b(k_rows[4 * m + 1]);                                                \
+        float128 kf2_ = v_convert_bf16_to_f32_all_b(k_rows[4 * m + 2]);                                                \
+        float128 kf3_ = v_convert_bf16_to_f32_all_b(k_rows[4 * m + 3]);                                                \
+        kf0_.v1 *= inv0_; kf1_.v1 *= inv1_; kf2_.v1 *= inv2_; kf3_.v1 *= inv3_;                                        \
+        kf0_.v2 *= inv0_; kf1_.v2 *= inv1_; kf2_.v2 *= inv2_; kf3_.v2 *= inv3_;                                        \
+        const bfloat128 kn0_ = v_convert_f32_to_bf16_all_b(kf0_);                                                      \
+        const bfloat128 kn1_ = v_convert_f32_to_bf16_all_b(kf1_);                                                      \
+        const bfloat128 kn2_ = v_convert_f32_to_bf16_all_b(kf2_);                                                      \
+        const bfloat128 kn3_ = v_convert_f32_to_bf16_all_b(kf3_);                                                      \
+        const int5 oc0_ = {0, 4 * m + 0, c, h, 0};                                                                     \
+        const int5 oc1_ = {0, 4 * m + 1, c, h, 0};                                                                     \
+        const int5 oc2_ = {0, 4 * m + 2, c, h, 0};                                                                     \
+        const int5 oc3_ = {0, 4 * m + 3, c, h, 0};                                                                     \
+        v_bf16_st_tnsr(oc0_, kn, kn0_);                                                                                \
+        v_bf16_st_tnsr(oc1_, kn, kn1_);                                                                                \
+        v_bf16_st_tnsr(oc2_, kn, kn2_);                                                                                \
+        v_bf16_st_tnsr(oc3_, kn, kn3_);                                                                                \
+        const float64 eg0_ = FACTOR(eg_m, 0);                                                                          \
+        const float64 eg1_ = FACTOR(eg_m, 1);                                                                          \
+        const float64 eg2_ = FACTOR(eg_m, 2);                                                                          \
+        const float64 eg3_ = FACTOR(eg_m, 3);                                                                          \
+        float128 kr0_ = v_convert_bf16_to_f32_all_b(kn0_);                                                             \
+        float128 kr1_ = v_convert_bf16_to_f32_all_b(kn1_);                                                             \
+        float128 kr2_ = v_convert_bf16_to_f32_all_b(kn2_);                                                             \
+        float128 kr3_ = v_convert_bf16_to_f32_all_b(kn3_);                                                             \
+        kr0_.v1 *= beta0_; kr1_.v1 *= beta1_; kr2_.v1 *= beta2_; kr3_.v1 *= beta3_;                                    \
+        kr0_.v2 *= beta0_; kr1_.v2 *= beta1_; kr2_.v2 *= beta2_; kr3_.v2 *= beta3_;                                    \
+        kr0_.v1 *= eg0_;   kr1_.v1 *= eg1_;   kr2_.v1 *= eg2_;   kr3_.v1 *= eg3_;                                      \
+        kr0_.v2 *= eg0_;   kr1_.v2 *= eg1_;   kr2_.v2 *= eg2_;   kr3_.v2 *= eg3_;                                      \
+        v_bf16_st_tnsr(oc0_, kb, v_convert_f32_to_bf16_all_b(kr0_));                                                   \
+        v_bf16_st_tnsr(oc1_, kb, v_convert_f32_to_bf16_all_b(kr1_));                                                   \
+        v_bf16_st_tnsr(oc2_, kb, v_convert_f32_to_bf16_all_b(kr2_));                                                   \
+        v_bf16_st_tnsr(oc3_, kb, v_convert_f32_to_bf16_all_b(kr3_));                                                   \
+        float128 vf0_ = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){v_base + j0_ * DV, t0_, 0, 0, 0}, qkv));   \
+        float128 vf1_ = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){v_base + j1_ * DV, t1_, 0, 0, 0}, qkv));   \
+        float128 vf2_ = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){v_base + j2_ * DV, t2_, 0, 0, 0}, qkv));   \
+        float128 vf3_ = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){v_base + j3_ * DV, t3_, 0, 0, 0}, qkv));   \
+        vf0_.v1 *= beta0_; vf1_.v1 *= beta1_; vf2_.v1 *= beta2_; vf3_.v1 *= beta3_;                                    \
+        vf0_.v2 *= beta0_; vf1_.v2 *= beta1_; vf2_.v2 *= beta2_; vf3_.v2 *= beta3_;                                    \
+        v_bf16_st_tnsr_partial(oc0_, vb, v_convert_f32_to_bf16_all_b(vf0_), 63, 0);                                    \
+        v_bf16_st_tnsr_partial(oc1_, vb, v_convert_f32_to_bf16_all_b(vf1_), 63, 0);                                    \
+        v_bf16_st_tnsr_partial(oc2_, vb, v_convert_f32_to_bf16_all_b(vf2_), 63, 0);                                    \
+        v_bf16_st_tnsr_partial(oc3_, vb, v_convert_f32_to_bf16_all_b(vf3_), 63, 0);                                    \
+        v_bf16_st_tnsr(oc0_, qn, zero);                                                                                \
+        v_bf16_st_tnsr(oc1_, qn, zero);                                                                                \
+        v_bf16_st_tnsr(oc2_, qn, zero);                                                                                \
+        v_bf16_st_tnsr(oc3_, qn, zero);                                                                                \
     } while (0)
 
-// Query slot 4m + N: the normalized query of token t_start + 4m + N, at its step. Slots past the chunk store nothing.
-#define QUERY_STEP(N)                                                                                                  \
+// Query slots 4m .. 4m + 3 interleaved by phase.
+#define QUERY_STEP4()                                                                                                  \
     do {                                                                                                               \
-        const int step_ = q_first + 3 * (4 * m + (N));                                                                 \
-        const int5 oc_ = {0, step_, c, h, 0};                                                                          \
-        const float64 inv_ = FACTOR(inv_m, N);                                                                         \
-        float128 qf_ = v_convert_bf16_to_f32_all_b(q_rows[4 * m + (N)]);                                               \
-        qf_.v1 *= inv_;                                                                                                \
-        qf_.v2 *= inv_;                                                                                                \
-        v_bf16_st_tnsr(oc_, qn, v_convert_f32_to_bf16_all_b(qf_), 0, step_ < 64, 0);                                   \
+        const int s0_ = q_first + 3 * (4 * m + 0);                                                                     \
+        const int s1_ = q_first + 3 * (4 * m + 1);                                                                     \
+        const int s2_ = q_first + 3 * (4 * m + 2);                                                                     \
+        const int s3_ = q_first + 3 * (4 * m + 3);                                                                     \
+        const float64 inv0_ = FACTOR(inv_m, 0);                                                                        \
+        const float64 inv1_ = FACTOR(inv_m, 1);                                                                        \
+        const float64 inv2_ = FACTOR(inv_m, 2);                                                                        \
+        const float64 inv3_ = FACTOR(inv_m, 3);                                                                        \
+        float128 qf0_ = v_convert_bf16_to_f32_all_b(q_rows[4 * m + 0]);                                                \
+        float128 qf1_ = v_convert_bf16_to_f32_all_b(q_rows[4 * m + 1]);                                                \
+        float128 qf2_ = v_convert_bf16_to_f32_all_b(q_rows[4 * m + 2]);                                                \
+        float128 qf3_ = v_convert_bf16_to_f32_all_b(q_rows[4 * m + 3]);                                                \
+        qf0_.v1 *= inv0_; qf1_.v1 *= inv1_; qf2_.v1 *= inv2_; qf3_.v1 *= inv3_;                                        \
+        qf0_.v2 *= inv0_; qf1_.v2 *= inv1_; qf2_.v2 *= inv2_; qf3_.v2 *= inv3_;                                        \
+        v_bf16_st_tnsr((int5){0, s0_, c, h, 0}, qn, v_convert_f32_to_bf16_all_b(qf0_), 0, s0_ < 64, 0);                \
+        v_bf16_st_tnsr((int5){0, s1_, c, h, 0}, qn, v_convert_f32_to_bf16_all_b(qf1_), 0, s1_ < 64, 0);                \
+        v_bf16_st_tnsr((int5){0, s2_, c, h, 0}, qn, v_convert_f32_to_bf16_all_b(qf2_), 0, s2_ < 64, 0);                \
+        v_bf16_st_tnsr((int5){0, s3_, c, h, 0}, qn, v_convert_f32_to_bf16_all_b(qf3_), 0, s3_ < 64, 0);                \
     } while (0)
 
 // Raw key row 4m + N into local memory.
@@ -216,19 +266,13 @@ void main(tensor qkv, tensor gates, tensor qn, tensor kn, tensor kb, tensor vb, 
                 const uchar256 pick = (uchar256)(unsigned char)(0x80 | ((m & 8) << 2) | (m & 7));
                 const float64 inv_m = v_f32_shuffle_b(k_inv, pick, 0, undefined_f32());
                 const float64 eg_m = v_f32_shuffle_b(eg, pick, 0, undefined_f32());
-                KEY_STEP(0);
-                KEY_STEP(1);
-                KEY_STEP(2);
-                KEY_STEP(3);
+                KEY_STEP4();
             }
 
             for (int m = 0; m < Q_SLOTS / 4; ++m) {
                 const uchar256 pick = (uchar256)(unsigned char)(0x80 | ((m & 8) << 2) | (m & 7));
                 const float64 inv_m = v_f32_shuffle_b(q_inv, pick, 0, undefined_f32());
-                QUERY_STEP(0);
-                QUERY_STEP(1);
-                QUERY_STEP(2);
-                QUERY_STEP(3);
+                QUERY_STEP4();
             }
         }
     }

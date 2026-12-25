@@ -103,8 +103,7 @@ impl Model {
                 (part, buffer, offset)
             })
             .collect();
-        let hidden_ok =
-            snapshot.hidden.len() == 2 * self.cfg.dim && self.scratch.contains_key("final.hidden");
+        let hidden_ok = snapshot.hidden.len() == 2 * self.cfg.dim && self.scratch.contains_key("final.hidden");
         if hidden_ok {
             parts.push((&snapshot.hidden, &self.scratch["final.hidden"], 0));
         }

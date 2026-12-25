@@ -160,7 +160,7 @@ fn compare(dump: &Checkpoint, cfg: &Config, name: &str, bytes: &[u8], tokens: us
         let want = golden(dump, &format!("{prefix}.gdp.gate"))?;
         let got = bf16_bytes_to_f32(bytes);
         let (c, gw) = (g.conv_channels(), g.gate_channels());
-        let gate: Vec<f32> = got.chunks(g.proj_channels()).flat_map(|row| row[c..c + gw].to_vec()).collect();
+        let gate: Vec<f32> = got.chunks(got.len() / tokens).flat_map(|row| row[c..c + gw].to_vec()).collect();
         let rel = report(&format!("{prefix}.gdp.gate"), &gate, &want);
         by_position(&gate, &want, tokens);
         return Some(rel);

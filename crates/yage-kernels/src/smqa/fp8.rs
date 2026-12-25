@@ -124,15 +124,15 @@ pub fn e4m3_value(byte: u8) -> f32 {
     sign * if exponent == 0 { mantissa * 2f32.powi(-9) } else { (1.0 + mantissa / 8.0) * 2f32.powi(exponent - 7) }
 }
 
-/// CPU reference of [`fp8_store`] for one row: e4m3fn bytes in element order (see [`to_device_order`]) and group
-/// scales.
+/// CPU reference of [`fp8_store`] for one row: Gaudi2 native fp8_143 bytes (max 240, -0 flushed to 0x00) in element
+/// order (see [`to_device_order`]) and power-of-two group scales.
 pub fn fp8_store_reference(x: &[bf16]) -> (Vec<u8>, Vec<f32>) {
     let (mut bytes, mut scales) = (Vec::with_capacity(x.len()), Vec::new());
     for group in x.chunks(GROUP) {
         let amax = group.iter().fold(0f32, |m, v| m.max(v.to_f32().abs()));
-        let scale = pow2_scale(amax);
+        let scale = fp8_143_scale(amax);
         let inv = if scale == 0.0 { 0.0 } else { 1.0 / scale };
-        bytes.extend(group.iter().map(|v| e4m3_byte(e4m3(v.to_f32() * inv))));
+        bytes.extend(group.iter().map(|v| e4m3_byte(fp8_143(v.to_f32() * inv))));
         scales.push(scale);
     }
     (bytes, scales)
@@ -142,9 +142,9 @@ pub fn fp8_row_reference(x: &[bf16]) -> Vec<bf16> {
     x.chunks(GROUP)
         .flat_map(|group| {
             let amax = group.iter().fold(0f32, |m, v| m.max(v.to_f32().abs()));
-            let scale = pow2_scale(amax);
+            let scale = fp8_143_scale(amax);
             let inv = if scale == 0.0 { 0.0 } else { 1.0 / scale };
-            group.iter().map(move |v| bf16::from_f32(e4m3(v.to_f32() * inv) * scale))
+            group.iter().map(move |v| bf16::from_f32(fp8_143(v.to_f32() * inv) * scale))
         })
         .collect()
 }

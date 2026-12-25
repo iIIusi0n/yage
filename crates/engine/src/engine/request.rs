@@ -24,6 +24,10 @@ impl Output {
         move |t| !(ignore_eos && t == eos)
     }
 
+    pub(super) fn masked_id(&self) -> Option<u32> {
+        self.request.ignore_eos.then_some(Special::Eos.id())
+    }
+
     /// Whether `token`, the device's greedy token, is the sampler's choice.
     pub(super) fn takes(&self, token: u32) -> bool {
         self.sampler.plain_greedy() && self.allowed()(token)

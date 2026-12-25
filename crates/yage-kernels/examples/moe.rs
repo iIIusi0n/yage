@@ -57,7 +57,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     failed |= route(&device, &stream, &mut rng, 131)?;
     let w1 = Weights::random(&mut rng, HIDDEN, LATENT);
     let w2 = Weights::random(&mut rng, LATENT, HIDDEN);
-    failed |= experts(&device, &stream, &mut rng, tokens, &w1, &w2)?;
+    failed |= experts(&device, &stream, &mut rng, tokens, &w1, &w2, false)?;
+    failed |= experts(&device, &stream, &mut rng, tokens, &w1, &w2, true)?;
     for (mme_tokens, tile_rows) in [(tokens, 16), (tokens, 64), (64, 16), (64, 64)] {
         failed |= mme(&device, &stream, &mut rng, mme_tokens, tile_rows, &w1, &w2)?;
     }
@@ -151,6 +152,7 @@ fn experts(
     tokens: usize,
     w1: &Weights,
     w2: &Weights,
+    paired: bool,
 ) -> Result<bool, Box<dyn Error>> {
     let z = rng.bf16s(tokens * LATENT, 1.0);
     let mut ids = vec![0i32; tokens * SLOTS];
@@ -177,10 +179,18 @@ fn experts(
     let yt = graph.external("y", DType::BF16, &[t, l])?;
     let normw = graph.external("norm", DType::BF16, &[l])?;
     let nt = graph.external("normed", DType::BF16, &[t, l])?;
-    moe::up(&mut graph, zt, it, w1t, s1t, at, CLAMP)?;
-    moe::down(&mut graph, at, it, wtt, w2t, s2t, yt)?;
+    if paired {
+        let plan = moe::pair(&mut graph, it, LOADED, "pair_plan")?;
+        moe::up_paired(&mut graph, zt, plan, w1t, s1t, at, CLAMP)?;
+        let total = moe::down_chunks(f);
+        let partial = moe::down_partial_paired_slice(&mut graph, at, plan, w2t, s2t, yt, 0, total, total, "")?;
+        moe::combine(&mut graph, partial, it, wtt, yt)?;
+    } else {
+        moe::up(&mut graph, zt, it, w1t, s1t, at, CLAMP)?;
+        moe::down(&mut graph, at, it, wtt, w2t, s2t, yt)?;
+    }
     norm::rms_norm(&mut graph, yt, normw, nt, EPS)?;
-    let recipe = graph.compile("moe_experts_test")?;
+    let recipe = graph.compile(if paired { "moe_experts_paired_test" } else { "moe_experts_test" })?;
     let norm_w = rng.bf16s(LATENT, 0.3);
     let started = Instant::now();
     let out = common::run(

@@ -15,7 +15,11 @@ static inline int64 lane_min(int64 x)
     return x;
 }
 
-void main(tensor values, tensor indices, tensor ids)
+void main(tensor values, tensor indices, tensor ids
+#ifdef YAGE_ARGMAX_WITH_MAX
+          , tensor maxima
+#endif
+)
 {
     const int5 start = get_index_space_offset();
     const int5 end = start + get_index_space_size();
@@ -33,5 +37,8 @@ void main(tensor values, tensor indices, tensor ids)
         const int64 index = lane_min(v_i32_sel_eq_f32_b(best, top, at, 0x7fffffff));
         const int5 oc = {r, 0, 0, 0, 0};
         v_i32_st_tnsr_partial(oc, ids, index, 0, 0);
+#ifdef YAGE_ARGMAX_WITH_MAX
+        v_f32_st_tnsr_partial(oc, maxima, top, 0, 0);
+#endif
     }
 }

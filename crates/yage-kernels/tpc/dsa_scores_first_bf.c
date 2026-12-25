@@ -65,7 +65,35 @@ void main(tensor scores_ok, tensor seqs, tensor run_keys, tensor run_rows, tenso
         v_i32_st_tnsr_partial(tc, out_thr, as_int64(meta.threshold), 0, 0);
 
         int64 ties_before = 0;
-        for (int p = 0; p < pairs; ++p) {
+        int p = 0;
+        for (; p + 1 < pairs; p += 2) {
+            const uint64 ua = *((uint64*)&k_vlm[p]);
+            const uint64 ub = *((uint64*)&k_vlm[p + 1]);
+            const uint64 v0 = v_u32_mov_dual_group_all_b(ua, 0xffffffff, 0, 0, 1, 1, MkWrA(3, 3, 3, 3), 0);
+            const uint64 v1 = v_u32_mov_dual_group_all_b(ua, 0xffffffff, 2, 2, 3, 3, MkWrA(3, 3, 3, 3), 0);
+            const uint64 v2 = v_u32_mov_dual_group_all_b(ub, 0xffffffff, 0, 0, 1, 1, MkWrA(3, 3, 3, 3), 0);
+            const uint64 v3 = v_u32_mov_dual_group_all_b(ub, 0xffffffff, 2, 2, 3, 3, MkWrA(3, 3, 3, 3), 0);
+            const uint64 s0 = v_u32_shuffle_b(v0, u2.mask, 0, v0);
+            const uint64 s1 = v_u32_shuffle_b(v1, u2.mask, 0, v1);
+            const uint64 s2 = v_u32_shuffle_b(v2, u2.mask, 0, v2);
+            const uint64 s3 = v_u32_shuffle_b(v3, u2.mask, 0, v3);
+            const uint64 k0 = v_u32_shr_vb(s0, 16u, 0, s0 & 0x0000ffffu, u2.p_odd);
+            const uint64 k1 = v_u32_shr_vb(s1, 16u, 0, s1 & 0x0000ffffu, u2.p_odd);
+            const uint64 k2 = v_u32_shr_vb(s2, 16u, 0, s2 & 0x0000ffffu, u2.p_odd);
+            const uint64 k3 = v_u32_shr_vb(s3, 16u, 0, s3 & 0x0000ffffu, u2.p_odd);
+            const yage_tie_quad sel = yage_tie_select_quad(k0, k1, k2, k3, meta, ties_before, tie_ctx);
+            ties_before = sel.ties_before;
+            const int base_row = (p << 7) + page_row;
+            v_i32_st_tnsr_sqz(first_out, run_keys, 0, as_int64(k0), 0, sel.lanes0);
+            v_i32_st_tnsr_sqz(first_out, run_rows, 1, as_int64(lane_id) + base_row, 0, sel.lanes0);
+            v_i32_st_tnsr_sqz(first_out, run_keys, 0, as_int64(k1), 0, sel.lanes1);
+            v_i32_st_tnsr_sqz(first_out, run_rows, 1, as_int64(lane_id) + (base_row + 64), 0, sel.lanes1);
+            v_i32_st_tnsr_sqz(first_out, run_keys, 0, as_int64(k2), 0, sel.lanes2);
+            v_i32_st_tnsr_sqz(first_out, run_rows, 1, as_int64(lane_id) + (base_row + 128), 0, sel.lanes2);
+            v_i32_st_tnsr_sqz(first_out, run_keys, 0, as_int64(k3), 0, sel.lanes3);
+            v_i32_st_tnsr_sqz(first_out, run_rows, 1, as_int64(lane_id) + (base_row + 192), 0, sel.lanes3);
+        }
+        for (; p < pairs; ++p) {
             // Unpack the linear ushort128 (lanes 0..127) into ka (0..63) and kb (64..127).
             const uint64 u = *((uint64*)&k_vlm[p]);
             const uint64 u0 = v_u32_mov_dual_group_all_b(u, 0xffffffff, 0, 0, 1, 1, MkWrA(3, 3, 3, 3), 0);

@@ -10,11 +10,10 @@ void main(tensor x, tensor out)
         for (int g = start[0]; g < end[0]; ++g) {
             const int5 c = {g << 7, t, 0, 0, 0};
             const float128 v = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x));
-            const yage_fp8_scale s = yage_fp8_group_scale(v);
-            float128 r;  // e4m3 value * power of two: exact
-            r.v1 = yage_e4m3_round(v.v1, s.inv) * s.scale;
-            r.v2 = yage_e4m3_round(v.v2, s.inv) * s.scale;
-            v_bf16_st_tnsr(c, out, v_convert_f32_to_bf16_all_b(r));
+            const yage_fp8_scale s = yage_fp8_143_group_scale(v);
+            const bfloat128 q = yage_fp8_143_quant(v, s);
+            const bfloat128_pair_t dq = yage_fp8_143_unpack(yage_fp8_143_pack(q, q));
+            v_bf16_st_tnsr(c, out, dq.v1 * yage_fp8_scale_bf16(s.scale));
         }
     }
 }

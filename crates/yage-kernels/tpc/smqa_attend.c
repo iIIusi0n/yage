@@ -16,7 +16,7 @@
 #define HEADS 8
 #define DIM 256
 #define TILE 64
-#define SPLITS 16
+#define SPLITS 12
 #define LN2 0.693147182f
 #define LOG2E 1.44269504f
 
@@ -30,6 +30,13 @@ __local__ union {
     float64 scores[TILE];
     bfloat128 pb[TILE];
 } tile_buf;
+// Shared 32 KiB VLM scratch (total VLM 66 KiB <= 80 KiB): Loop 1 holds dual-folded partials across all positions so
+// the final group+XOR butterfly runs 4-way with zero stalls; Loop 2b caches decoded V so acc stays in VRF across
+// two 4-head passes (cutting acc VLM traffic from 64 loads+stores/pos to 1 load+store/tile).
+__local__ union {
+    float64 e_buf[TILE * 2];
+    bfloat128 v_tile[TILE * 2];
+} scratch_buf;
 __local__ int positions[TILE];
 
 // Butterfly lane classes: nonzero in odd dual groups, in dual groups 2 and 3, in the upper group of a dual group.
@@ -82,19 +89,6 @@ static inline float64 fold_group(float64 a, float64 b, uint64 which)
     return keep + v_f32_mov_group_b(give, 0xffffffff, 63, yage_undef_f32());
 }
 
-// The lane sums of d0..d7, dh's in every lane of its group of 8 (16*(h%4) + 8*(h/4)).
-static inline float64 head_sums(float64 d0, float64 d1, float64 d2, float64 d3, float64 d4, float64 d5, float64 d6,
-                                float64 d7, lanes_t c)
-{
-    const float64 e0 = fold_dual2(fold_dual1(d0, d1, c.odd_dual), fold_dual1(d2, d3, c.odd_dual), c.high_dual);
-    const float64 e1 = fold_dual2(fold_dual1(d4, d5, c.odd_dual), fold_dual1(d6, d7, c.odd_dual), c.high_dual);
-    float64 f = fold_group(e0, e1, c.upper);
-    f += v_f32_shuffle_b(f, c.xor4, 0, yage_undef_f32());
-    f += v_f32_shuffle_b(f, c.xor2, 0, yage_undef_f32());
-    f += v_f32_shuffle_b(f, c.xor1, 0, yage_undef_f32());
-    return f;
-}
-
 // Head h's 32-bit lane (16*(h%4) + 8*(h/4)) broadcast to all 64 lanes; h must be a constant 0..7.
 #define HEAD_VALUE(x, h)                                                                                               \
     v_f32_mov_dual_group_all_b(                                                                                        \
@@ -113,6 +107,10 @@ static inline bfloat128 pack_pb(float64 p)
 }
 
 #define HEAD_BF16(pb_all, h) (*(bfloat128*)&(float64){HEAD_VALUE(*(float64*)&(pb_all), (h))})
+// Broadcast dual group `dg` (0..3) of an already-shuffled pb_all vector into all 128 BF16 lanes.
+#define DG_BF16(sh, dg)                                                                                                \
+    (*(bfloat128*)&(float64){v_f32_mov_dual_group_all_b((sh), 0xffffffff, (dg), (dg), (dg), (dg), MkWrA(3, 3, 3, 3),   \
+                                                        yage_undef_f32())})
 
 // Next scale of a row through the BF16 view of f32 scales (see smqa_kv_gather.c).
 #define NEXT_SCALE(SP) (*(bfloat128*)&(float64){v_f32_ld_g_inc_b(&(SP))})
@@ -123,7 +121,7 @@ static inline bfloat128_pair_t load_half(tensor kv, tensor kv_scales, int pos, i
     const int5 c = {offset, pos, 0, 0, 0};
     const int5 sc = {scale_col, pos, 0, 0, 0};
     __global__ void* sp = gen_addr(sc, kv_scales);
-    bfloat128_pair_t x = yage_e4m3_unpack(v_u8_ld_tnsr_b(c, kv, SW_L0CS));
+    bfloat128_pair_t x = yage_fp8_143_unpack(v_u8_ld_tnsr_b(c, kv, SW_L0CS));
     const bfloat128 s0 = NEXT_SCALE(sp);
     const bfloat128 s1 = NEXT_SCALE(sp);
     x.v1 = x.v1 * s0;
@@ -212,8 +210,7 @@ void main(tensor q, tensor kv, tensor kv_scales, tensor list, tensor count, tens
                         positions[i] = s_i32_ld_g_inc(&lp);
                     }
 
-                    // Loop 1: Q·K scores across 8 heads (all 8 lo mul_acc32 then 8 hi mac_acc32 hides MAC latency).
-                    float64 tile_max = neg_inf;
+                    // Loop 1a: Q·K scores across 8 heads + dual-group folds (8-way MACs, 4-way fold_dual1, 2-way fold_dual2).
                     for (int i = 0; i < tile; ++i) {
                         const bfloat128_pair_t k = load_half(kv, kv_scales, positions[i], 0, 1);
                         float128 d0 = v_bf16_mul_acc32_b(query[0], k.v1);
@@ -232,10 +229,69 @@ void main(tensor q, tensor kv, tensor kv_scales, tensor list, tensor count, tens
                         d5 = v_bf16_mac_acc32_b(query[11], k.v2, d5, (e_no_negation) << 1);
                         d6 = v_bf16_mac_acc32_b(query[13], k.v2, d6, (e_no_negation) << 1);
                         d7 = v_bf16_mac_acc32_b(query[15], k.v2, d7, (e_no_negation) << 1);
-                        const float64 si = head_sums(d0.v1 + d0.v2, d1.v1 + d1.v2, d2.v1 + d2.v2, d3.v1 + d3.v2,
-                                                     d4.v1 + d4.v2, d5.v1 + d5.v2, d6.v1 + d6.v2, d7.v1 + d7.v2, lanes)
-                                         * sm_scale_log2;
-                        tile_buf.scores[i] = si;
+                        const float64 a0 = d0.v1 + d0.v2, a1 = d1.v1 + d1.v2;
+                        const float64 a2 = d2.v1 + d2.v2, a3 = d3.v1 + d3.v2;
+                        const float64 a4 = d4.v1 + d4.v2, a5 = d5.v1 + d5.v2;
+                        const float64 a6 = d6.v1 + d6.v2, a7 = d7.v1 + d7.v2;
+                        const float64 c0 = fold_dual1(a0, a1, lanes.odd_dual);
+                        const float64 c1 = fold_dual1(a2, a3, lanes.odd_dual);
+                        const float64 c2 = fold_dual1(a4, a5, lanes.odd_dual);
+                        const float64 c3 = fold_dual1(a6, a7, lanes.odd_dual);
+                        scratch_buf.e_buf[2 * i] = fold_dual2(c0, c1, lanes.high_dual);
+                        scratch_buf.e_buf[2 * i + 1] = fold_dual2(c2, c3, lanes.high_dual);
+                    }
+
+                    // Loop 1b: 4-way group fold + XOR butterfly + scale + tile_max (hides all shuffle/add stalls).
+                    float64 tile_max = neg_inf;
+                    int k1 = 0;
+                    for (; k1 + 3 < tile; k1 += 4) {
+                        const float64 e00 = scratch_buf.e_buf[2 * k1 + 0], e01 = scratch_buf.e_buf[2 * k1 + 1];
+                        const float64 e10 = scratch_buf.e_buf[2 * k1 + 2], e11 = scratch_buf.e_buf[2 * k1 + 3];
+                        const float64 e20 = scratch_buf.e_buf[2 * k1 + 4], e21 = scratch_buf.e_buf[2 * k1 + 5];
+                        const float64 e30 = scratch_buf.e_buf[2 * k1 + 6], e31 = scratch_buf.e_buf[2 * k1 + 7];
+                        const float64 k0 = v_f32_sel_eq_u32_b(lanes.upper, 0, e00, e01);
+                        const float64 g0 = v_f32_sel_eq_u32_b(lanes.upper, 0, e01, e00);
+                        const float64 k1v = v_f32_sel_eq_u32_b(lanes.upper, 0, e10, e11);
+                        const float64 g1 = v_f32_sel_eq_u32_b(lanes.upper, 0, e11, e10);
+                        const float64 k2 = v_f32_sel_eq_u32_b(lanes.upper, 0, e20, e21);
+                        const float64 g2 = v_f32_sel_eq_u32_b(lanes.upper, 0, e21, e20);
+                        const float64 k3 = v_f32_sel_eq_u32_b(lanes.upper, 0, e30, e31);
+                        const float64 g3 = v_f32_sel_eq_u32_b(lanes.upper, 0, e31, e30);
+                        float64 f0 = k0 + v_f32_mov_group_b(g0, 0xffffffff, 63, yage_undef_f32());
+                        float64 f1 = k1v + v_f32_mov_group_b(g1, 0xffffffff, 63, yage_undef_f32());
+                        float64 f2 = k2 + v_f32_mov_group_b(g2, 0xffffffff, 63, yage_undef_f32());
+                        float64 f3 = k3 + v_f32_mov_group_b(g3, 0xffffffff, 63, yage_undef_f32());
+                        const float64 x04 = v_f32_shuffle_b(f0, lanes.xor4, 0, yage_undef_f32());
+                        const float64 x14 = v_f32_shuffle_b(f1, lanes.xor4, 0, yage_undef_f32());
+                        const float64 x24 = v_f32_shuffle_b(f2, lanes.xor4, 0, yage_undef_f32());
+                        const float64 x34 = v_f32_shuffle_b(f3, lanes.xor4, 0, yage_undef_f32());
+                        f0 += x04; f1 += x14; f2 += x24; f3 += x34;
+                        const float64 x02 = v_f32_shuffle_b(f0, lanes.xor2, 0, yage_undef_f32());
+                        const float64 x12 = v_f32_shuffle_b(f1, lanes.xor2, 0, yage_undef_f32());
+                        const float64 x22 = v_f32_shuffle_b(f2, lanes.xor2, 0, yage_undef_f32());
+                        const float64 x32 = v_f32_shuffle_b(f3, lanes.xor2, 0, yage_undef_f32());
+                        f0 += x02; f1 += x12; f2 += x22; f3 += x32;
+                        const float64 x01 = v_f32_shuffle_b(f0, lanes.xor1, 0, yage_undef_f32());
+                        const float64 x11 = v_f32_shuffle_b(f1, lanes.xor1, 0, yage_undef_f32());
+                        const float64 x21 = v_f32_shuffle_b(f2, lanes.xor1, 0, yage_undef_f32());
+                        const float64 x31 = v_f32_shuffle_b(f3, lanes.xor1, 0, yage_undef_f32());
+                        const float64 s0 = (f0 + x01) * sm_scale_log2;
+                        const float64 s1 = (f1 + x11) * sm_scale_log2;
+                        const float64 s2 = (f2 + x21) * sm_scale_log2;
+                        const float64 s3 = (f3 + x31) * sm_scale_log2;
+                        tile_buf.scores[k1 + 0] = s0;
+                        tile_buf.scores[k1 + 1] = s1;
+                        tile_buf.scores[k1 + 2] = s2;
+                        tile_buf.scores[k1 + 3] = s3;
+                        tile_max = v_f32_max_b(tile_max, v_f32_max_b(v_f32_max_b(s0, s1), v_f32_max_b(s2, s3)));
+                    }
+                    for (; k1 < tile; ++k1) {
+                        float64 f = fold_group(scratch_buf.e_buf[2 * k1], scratch_buf.e_buf[2 * k1 + 1], lanes.upper);
+                        f += v_f32_shuffle_b(f, lanes.xor4, 0, yage_undef_f32());
+                        f += v_f32_shuffle_b(f, lanes.xor2, 0, yage_undef_f32());
+                        f += v_f32_shuffle_b(f, lanes.xor1, 0, yage_undef_f32());
+                        const float64 si = f * sm_scale_log2;
+                        tile_buf.scores[k1] = si;
                         tile_max = v_f32_max_b(tile_max, si);
                     }
 
@@ -279,17 +335,95 @@ void main(tensor q, tensor kv, tensor kv_scales, tensor list, tensor count, tens
                         tile_buf.pb[i] = pack_pb(p);
                     }
 
-                    // Loop 2b: V accumulation across 8 heads with zero per-head BF16 converts.
-                    for (int j = 0; j < tile; ++j) {
-                        const bfloat128_pair_t v = load_half(kv, kv_scales, positions[j], 256, 5);
-                        const bfloat128 pb_all = tile_buf.pb[j];
-#define ACCUMULATE(h)                                                                                                  \
-    {                                                                                                                  \
-        const bfloat128 pb = HEAD_BF16(pb_all, h);                                                                     \
-        acc[2 * (h)] = v_bf16_mac_acc32_b(v.v1, pb, acc[2 * (h)], (e_no_negation) << 1);                               \
-        acc[2 * (h) + 1] = v_bf16_mac_acc32_b(v.v2, pb, acc[2 * (h) + 1], (e_no_negation) << 1);                       \
-    }
-                        EACH_HEAD(ACCUMULATE)
+                    // Loop 2b: VRF-resident V accumulation in two 4-head passes (heads 0..3 decode V into v_tile,
+                    // heads 4..7 reuse v_tile; one shuffle serves all 4 heads per pass).
+                    {
+                        float128 a0 = acc[0], a1 = acc[1], a2 = acc[2], a3 = acc[3];
+                        float128 a4 = acc[4], a5 = acc[5], a6 = acc[6], a7 = acc[7];
+                        for (int j = 0; j < tile; ++j) {
+                            const bfloat128 pb_all = tile_buf.pb[j];
+                            const float64 sh =
+                                v_f32_shuffle_b(*(float64*)&pb_all, (uchar256)(unsigned char)0x80, 0, yage_undef_f32());
+                            const bfloat128_pair_t v = load_half(kv, kv_scales, positions[j], 256, 5);
+                            scratch_buf.v_tile[2 * j] = v.v1;
+                            scratch_buf.v_tile[2 * j + 1] = v.v2;
+                            const bfloat128 p0 = DG_BF16(sh, 0);
+                            const bfloat128 p1 = DG_BF16(sh, 1);
+                            const bfloat128 p2 = DG_BF16(sh, 2);
+                            const bfloat128 p3 = DG_BF16(sh, 3);
+                            a0 = v_bf16_mac_acc32_b(v.v1, p0, a0, (e_no_negation) << 1);
+                            a2 = v_bf16_mac_acc32_b(v.v1, p1, a2, (e_no_negation) << 1);
+                            a4 = v_bf16_mac_acc32_b(v.v1, p2, a4, (e_no_negation) << 1);
+                            a6 = v_bf16_mac_acc32_b(v.v1, p3, a6, (e_no_negation) << 1);
+                            a1 = v_bf16_mac_acc32_b(v.v2, p0, a1, (e_no_negation) << 1);
+                            a3 = v_bf16_mac_acc32_b(v.v2, p1, a3, (e_no_negation) << 1);
+                            a5 = v_bf16_mac_acc32_b(v.v2, p2, a5, (e_no_negation) << 1);
+                            a7 = v_bf16_mac_acc32_b(v.v2, p3, a7, (e_no_negation) << 1);
+                        }
+                        acc[0] = a0; acc[1] = a1; acc[2] = a2; acc[3] = a3;
+                        acc[4] = a4; acc[5] = a5; acc[6] = a6; acc[7] = a7;
+                    }
+                    {
+                        float128 a0 = acc[8], a1 = acc[9], a2 = acc[10], a3 = acc[11];
+                        float128 a4 = acc[12], a5 = acc[13], a6 = acc[14], a7 = acc[15];
+                        int j = 0;
+                        for (; j + 1 < tile; j += 2) {
+                            const bfloat128 pb0 = tile_buf.pb[j];
+                            const bfloat128 pb1 = tile_buf.pb[j + 1];
+                            const float64 sh0 =
+                                v_f32_shuffle_b(*(float64*)&pb0, (uchar256)(unsigned char)0xa0, 0, yage_undef_f32());
+                            const float64 sh1 =
+                                v_f32_shuffle_b(*(float64*)&pb1, (uchar256)(unsigned char)0xa0, 0, yage_undef_f32());
+                            const bfloat128 v0_lo = scratch_buf.v_tile[2 * j];
+                            const bfloat128 v0_hi = scratch_buf.v_tile[2 * j + 1];
+                            const bfloat128 p00 = DG_BF16(sh0, 0);
+                            const bfloat128 p01 = DG_BF16(sh0, 1);
+                            const bfloat128 p02 = DG_BF16(sh0, 2);
+                            const bfloat128 p03 = DG_BF16(sh0, 3);
+                            const bfloat128 p10 = DG_BF16(sh1, 0);
+                            const bfloat128 p11 = DG_BF16(sh1, 1);
+                            const bfloat128 p12 = DG_BF16(sh1, 2);
+                            const bfloat128 p13 = DG_BF16(sh1, 3);
+                            a0 = v_bf16_mac_acc32_b(v0_lo, p00, a0, (e_no_negation) << 1);
+                            a2 = v_bf16_mac_acc32_b(v0_lo, p01, a2, (e_no_negation) << 1);
+                            a4 = v_bf16_mac_acc32_b(v0_lo, p02, a4, (e_no_negation) << 1);
+                            a6 = v_bf16_mac_acc32_b(v0_lo, p03, a6, (e_no_negation) << 1);
+                            a1 = v_bf16_mac_acc32_b(v0_hi, p00, a1, (e_no_negation) << 1);
+                            a3 = v_bf16_mac_acc32_b(v0_hi, p01, a3, (e_no_negation) << 1);
+                            a5 = v_bf16_mac_acc32_b(v0_hi, p02, a5, (e_no_negation) << 1);
+                            a7 = v_bf16_mac_acc32_b(v0_hi, p03, a7, (e_no_negation) << 1);
+                            const bfloat128 v1_lo = scratch_buf.v_tile[2 * j + 2];
+                            const bfloat128 v1_hi = scratch_buf.v_tile[2 * j + 3];
+                            a0 = v_bf16_mac_acc32_b(v1_lo, p10, a0, (e_no_negation) << 1);
+                            a2 = v_bf16_mac_acc32_b(v1_lo, p11, a2, (e_no_negation) << 1);
+                            a4 = v_bf16_mac_acc32_b(v1_lo, p12, a4, (e_no_negation) << 1);
+                            a6 = v_bf16_mac_acc32_b(v1_lo, p13, a6, (e_no_negation) << 1);
+                            a1 = v_bf16_mac_acc32_b(v1_hi, p10, a1, (e_no_negation) << 1);
+                            a3 = v_bf16_mac_acc32_b(v1_hi, p11, a3, (e_no_negation) << 1);
+                            a5 = v_bf16_mac_acc32_b(v1_hi, p12, a5, (e_no_negation) << 1);
+                            a7 = v_bf16_mac_acc32_b(v1_hi, p13, a7, (e_no_negation) << 1);
+                        }
+                        for (; j < tile; ++j) {
+                            const bfloat128 pb_all = tile_buf.pb[j];
+                            const float64 sh =
+                                v_f32_shuffle_b(*(float64*)&pb_all, (uchar256)(unsigned char)0xa0, 0, yage_undef_f32());
+                            const bfloat128 v_lo = scratch_buf.v_tile[2 * j];
+                            const bfloat128 v_hi = scratch_buf.v_tile[2 * j + 1];
+                            const bfloat128 p0 = DG_BF16(sh, 0);
+                            const bfloat128 p1 = DG_BF16(sh, 1);
+                            const bfloat128 p2 = DG_BF16(sh, 2);
+                            const bfloat128 p3 = DG_BF16(sh, 3);
+                            a0 = v_bf16_mac_acc32_b(v_lo, p0, a0, (e_no_negation) << 1);
+                            a2 = v_bf16_mac_acc32_b(v_lo, p1, a2, (e_no_negation) << 1);
+                            a4 = v_bf16_mac_acc32_b(v_lo, p2, a4, (e_no_negation) << 1);
+                            a6 = v_bf16_mac_acc32_b(v_lo, p3, a6, (e_no_negation) << 1);
+                            a1 = v_bf16_mac_acc32_b(v_hi, p0, a1, (e_no_negation) << 1);
+                            a3 = v_bf16_mac_acc32_b(v_hi, p1, a3, (e_no_negation) << 1);
+                            a5 = v_bf16_mac_acc32_b(v_hi, p2, a5, (e_no_negation) << 1);
+                            a7 = v_bf16_mac_acc32_b(v_hi, p3, a7, (e_no_negation) << 1);
+                        }
+                        acc[8] = a0; acc[9] = a1; acc[10] = a2; acc[11] = a3;
+                        acc[12] = a4; acc[13] = a5; acc[14] = a6; acc[15] = a7;
                     }
                     l = v_f32_mac_b(l, rescale, p_sum0 + p_sum1);
                     m = m_new;

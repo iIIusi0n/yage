@@ -7,13 +7,14 @@ use std::collections::VecDeque;
 use std::sync::mpsc;
 use std::time::Instant;
 
-use nemochonk::forward::PAGE_ROWS;
+use nemochonk::forward::{PAGE_ROWS, SAMPLE_ROW_WORDS};
 
 use super::eviction::Moving;
 use super::prefill::Prefill;
 use super::request::{Kept, Running};
 use super::{Event, GenerateRequest};
 use crate::prefix::{BLOCK_ROWS, PrefixCache, Rows};
+use crate::sampler::{FilteredRow, VerifyPick};
 use crate::{Entry, Model, Result};
 
 /// One cache page in so many is freed of prefix cache entries while idle, so the next prompts need not wait for it.
@@ -231,30 +232,49 @@ impl Scheduler {
     fn decode_step(&mut self, model: &mut Model) -> Result<()> {
         let batch: Vec<Entry> =
             self.running.iter().map(|r| Entry { seq: r.seq, token: r.token, position: r.position }).collect();
-        let sampled: Vec<usize> = self
-            .running
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| (!r.out.sampler.plain_greedy()).then_some(i))
-            .collect();
-        let need_greedy = sampled.len() < self.running.len();
-        let (greedy, mut logits) = if sampled.is_empty() {
-            (model.decode(&batch)?, Vec::new())
+        let mut params = vec![[0.0f32; 4]; self.running.len()];
+        let mut filtered = Vec::new();
+        let mut full_logits = Vec::new();
+        for (i, r) in self.running.iter().enumerate() {
+            if r.out.sampler.plain_greedy() {
+                continue;
+            }
+            if let Some(p) = r.out.sampler.device_filter_params(r.out.masked_id()) {
+                params[i] = p;
+                filtered.push(i);
+            } else {
+                full_logits.push(i);
+            }
+        }
+        let need_greedy = filtered.len() + full_logits.len() < self.running.len();
+        let (greedy, sample, mut logits) = if filtered.is_empty() && full_logits.is_empty() {
+            (model.decode(&batch)?, Vec::new(), Vec::new())
         } else {
-            model.decode_with_logits(&batch, &sampled, need_greedy)?
+            model.decode_sampled(&batch, &params, &filtered, &full_logits, need_greedy)?
         };
         let vocab = model.config().vocab;
-        let mut sampled_pos = 0usize;
+        let (mut filt_pos, mut full_pos) = (0usize, 0usize);
         for (i, r) in self.running.iter_mut().enumerate() {
-            let next = if sampled.get(sampled_pos) == Some(&i) {
-                let row = &mut logits[sampled_pos * vocab..][..vocab];
-                sampled_pos += 1;
-                r.out.sampler.sample(row, r.out.allowed())
+            let masked_id = r.out.masked_id();
+            let next = if filtered.get(filt_pos) == Some(&i) {
+                let row = FilteredRow::from_words(&sample[filt_pos * SAMPLE_ROW_WORDS..][..SAMPLE_ROW_WORDS]);
+                filt_pos += 1;
+                match r.out.sampler.sample_filtered(row, masked_id) {
+                    Some(id) => id,
+                    None => {
+                        let mut full = model.logits(i)?;
+                        r.out.sampler.sample_masked(&mut full, masked_id)
+                    }
+                }
+            } else if full_logits.get(full_pos) == Some(&i) {
+                let row = &mut logits[full_pos * vocab..][..vocab];
+                full_pos += 1;
+                r.out.sampler.sample_masked(row, masked_id)
             } else if r.out.takes(greedy[i]) {
                 greedy[i]
             } else {
                 let mut row = model.logits(i)?;
-                r.out.sampler.sample(&mut row, r.out.allowed())
+                r.out.sampler.sample_masked(&mut row, masked_id)
             };
             r.advance(next, 1);
             if r.finished.is_some() && r.keeps(&self.cache) {
@@ -288,28 +308,51 @@ impl Scheduler {
             model.draft(r.seq, r.token)?;
         }
         let vocab = model.config().vocab;
-        let (drafts, greedy, mut logits) = if r.out.sampler.plain_greedy() {
+        let masked_id = r.out.masked_id();
+        let (drafts, greedy, sample, mut logits) = if r.out.sampler.plain_greedy() {
             let (drafts, greedy) = model.verify(r.seq, r.token, r.position)?;
-            (drafts, greedy, Vec::new())
+            (drafts, greedy, Vec::new(), Vec::new())
+        } else if let Some(p) = r.out.sampler.device_filter_params(masked_id) {
+            let (drafts, sample) = model.verify_filtered(r.seq, r.token, r.position, p)?;
+            (drafts, Vec::new(), sample, Vec::new())
         } else {
             let (drafts, logits) = model.verify_sampled(r.seq, r.token, r.position)?;
-            (drafts, Vec::new(), logits)
+            (drafts, Vec::new(), Vec::new(), logits)
         };
         let mut accepted = 0;
         let next = loop {
-            let chosen = if !logits.is_empty() {
+            let chosen = if !sample.is_empty() {
+                let row = FilteredRow::from_words(&sample[accepted * SAMPLE_ROW_WORDS..][..SAMPLE_ROW_WORDS]);
+                match drafts.get(accepted) {
+                    Some(&draft) => match r.out.sampler.verify_filtered(row, draft, masked_id) {
+                        VerifyPick::Accept => None,
+                        VerifyPick::Replace(id) => Some(id),
+                        VerifyPick::Fallback => {
+                            let mut full = model.logits(accepted)?;
+                            r.out.sampler.verify_masked(&mut full, draft, masked_id)
+                        }
+                    },
+                    None => match r.out.sampler.sample_filtered(row, masked_id) {
+                        Some(id) => Some(id),
+                        None => {
+                            let mut full = model.logits(accepted)?;
+                            Some(r.out.sampler.sample_masked(&mut full, masked_id))
+                        }
+                    },
+                }
+            } else if !logits.is_empty() {
                 let row = &mut logits[accepted * vocab..][..vocab];
                 match drafts.get(accepted) {
-                    Some(&draft) => r.out.sampler.verify(row, draft, r.out.allowed()),
-                    None => Some(r.out.sampler.sample(row, r.out.allowed())),
+                    Some(&draft) => r.out.sampler.verify_masked(row, draft, masked_id),
+                    None => Some(r.out.sampler.sample_masked(row, masked_id)),
                 }
             } else if r.out.takes(greedy[accepted]) {
                 (greedy[accepted] != drafts.get(accepted).copied().unwrap_or(u32::MAX)).then_some(greedy[accepted])
             } else {
                 let mut row = model.logits(accepted)?;
                 match drafts.get(accepted) {
-                    Some(&draft) => r.out.sampler.verify(&mut row, draft, r.out.allowed()),
-                    None => Some(r.out.sampler.sample(&mut row, r.out.allowed())),
+                    Some(&draft) => r.out.sampler.verify_masked(&mut row, draft, masked_id),
+                    None => Some(r.out.sampler.sample_masked(&mut row, masked_id)),
                 }
             };
             match chosen {

@@ -35,9 +35,9 @@ pub const HEAD_DIM: usize = 256;
 pub const INDEX_HEADS: usize = 4;
 /// Cache rows per page: page `i` of a sequence holds its positions `i * PAGE_ROWS ..` at consecutive rows.
 pub const PAGE_ROWS: usize = 16384;
-/// Slices of a token's selected positions that attention computes apart and merges: Hopper's decode split for up to
-/// 16 tokens (sparse_mqa.md §5.4), fixed so that results do not depend on how tokens are batched.
-pub const SPLITS: usize = 16;
+/// Slices of a token's selected positions that attention computes apart and merges: 12 slices × 2 head groups = 24
+/// members per token, filling all 24 TPCs cleanly for every batch size.
+pub const SPLITS: usize = 12;
 /// Largest e4m3fn magnitude.
 pub const E4M3_MAX: f32 = 448.0;
 /// Largest Gaudi2 native fp8_143 magnitude.

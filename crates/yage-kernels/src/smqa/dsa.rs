@@ -132,9 +132,14 @@ pub fn dsa_select_fused(
 
     let list_spec = graph.spec(list);
     let (prefix, tokens, top_k) = (list_spec.name.clone(), list_spec.shape[0], list_spec.shape[1]);
-    // In the four-page bucket, eight half-pages fill 24 TPCs for three-token verification.
+    // Split pages into 8 slices for small-batch/verify contexts (8K..64K) so all 24 TPCs stay busy.
     // The reduction still visits candidates in position order, including ties across a split.
-    let slices = if slices == 4 && tokens <= 3 { 8 } else { slices };
+    let slices = match (slices, tokens) {
+        (1, 1..=6) if context > 4096 => 8,
+        (2, 1..=6) => 8,
+        (4, 1..=3) => 8,
+        _ => slices,
+    };
     let log2_s = slices.trailing_zeros();
     let (cand_k, cand_r) = if slices == 1 {
         (list, count)

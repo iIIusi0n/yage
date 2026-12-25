@@ -35,8 +35,13 @@ static inline int yage_row(tensor seqs, int sequence, int position)
     return yage_page_row(seqs, sequence, position >> YAGE_PAGE_SHIFT) + (position & (YAGE_PAGE_ROWS - 1));
 }
 
-// Fused DSA normally assigns one page per slice. Two slices per page split it in half.
+// Fused DSA assigns one page per slice, or splits each page into 2, 4 or 8 sub-slices for better TPC utilization.
 static inline int yage_slice_shift(tensor seqs, int slices)
 {
-    return slices == 2 * (get_dim_size(seqs, 0) - 1) ? YAGE_PAGE_SHIFT - 1 : YAGE_PAGE_SHIFT;
+    const int pages = get_dim_size(seqs, 0) - 1;
+    int shift = YAGE_PAGE_SHIFT;
+    for (int p = pages; p < slices; p <<= 1) {
+        --shift;
+    }
+    return shift;
 }

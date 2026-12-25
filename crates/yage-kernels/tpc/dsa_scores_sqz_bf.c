@@ -20,6 +20,7 @@ void main(tensor scores_ok, tensor seqs, tensor in_thr, tensor cand_k, tensor ca
     const int base_pos = s_i32_ld_g((__global__ int*)gen_addr(pc0, seqs));
     const uint64 lane_id = read_lane_id_4b_b();
     const ushort128 lane_2b = read_lane_id_2b_b();
+    const uchar256 own = yage_lane_own();
     const int64 zero = 0;
 
     if (first_pos >= base_pos + t0 + end[0]) {
@@ -117,7 +118,7 @@ void main(tensor scores_ok, tensor seqs, tensor in_thr, tensor cand_k, tensor ca
             }
         }
 
-        const int64 n_pairs = v_convert_f32_to_i32_b(yage_lane_sum(v_convert_i32_to_f32_b(cnt0 + cnt1, 0)), SW_RZ);
+        const int64 n_pairs = yage_lane_sum_i32(cnt0 + cnt1, own);
         // Pad to the 64-pair boundary (see the top).
         const int64 rem = (64 - (n_pairs & 63)) & 63;
         const int64 pad32 = v_i32_sel_less_u32_b(lane_id, as_uint64(rem), -1, 0);

@@ -20,21 +20,38 @@ pub const GROUP: usize = 256;
 /// `k` values per e8m0 scale; `K` must be a multiple.
 pub const BLOCK: usize = 32;
 /// e8m0 scales the dequantizer reproduces exactly. Below 2, small codes would give BF16 subnormals, which the TPC
-/// flushes to zero; above 248 the scale's BF16 exponent overflows. NemoChonk's scales lie in 74..=124.
-pub const SCALES: std::ops::RangeInclusive<u8> = 2..=248;
+/// flushes to zero; above 240 the scale's BF16 exponent (`s + 14`) overflows. NemoChonk's scales lie in 74..=124.
+pub const SCALES: std::ops::RangeInclusive<u8> = 2..=240;
 
 /// A block scale outside [`SCALES`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("e8m0 scale {0} is outside the exactly supported range 2..=248")]
+#[error("e8m0 scale {0} is outside the exactly supported range 2..=240")]
 pub struct ScaleOutOfRange(pub u8);
 
 pub(crate) const KERNEL: Kernel = Kernel { guid: GUID, elf: elfs::MXFP4_DEQUANT, instantiate, in_place: &[] };
 
 const E2M1: [f32; 16] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];
 
-/// Transpose the two column halves together. Keep at most 32 destination lines active
-/// even when consecutive rows are a page apart (N = 4096).
-fn transpose(src: &[u8], dst: &mut [u8], n: usize, rows: usize) {
+/// Remaps a checkpoint byte `[odd_nibble | even_nibble]` into a disjoint `fp8_152` pair:
+/// - `odd` occupies bits `[7, 3, 2, 1]` (`0x8e`), directly representing `E2M1(odd) * 2^-14` in `fp8_152`.
+/// - `even` occupies bits `[0, 4, 5, 6]` (`0x71`), whose byte bit-reversal (`brev.u8`) is `0x8e` = `E2M1(even) * 2^-14`.
+const REMAP: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let even = (b as u8) & 0x0f;
+        let odd = (b as u8) >> 4;
+        let odd_f8 = ((odd & 8) << 4) | ((odd & 7) << 1);
+        let even_f8 = ((even & 8) << 4) | ((even & 7) << 1);
+        table[b] = odd_f8 | even_f8.reverse_bits();
+        b += 1;
+    }
+    table
+};
+
+/// Transpose the two column halves together, transforming each byte with `map`. Keeps at most 32 destination lines
+/// active even when consecutive rows are a page apart (N = 4096).
+fn transpose_with(src: &[u8], dst: &mut [u8], n: usize, rows: usize, map: impl Fn(u8) -> u8) {
     for g in (0..n).step_by(GROUP) {
         for r in (0..rows).step_by(32) {
             let end = rows.min(r + 32);
@@ -43,12 +60,16 @@ fn transpose(src: &[u8], dst: &mut [u8], n: usize, rows: usize) {
                 let hi = lo + GROUP / 2 * rows;
                 for i in r..end {
                     let at = i * n + g + 2 * j;
-                    dst[at] = src[lo + i];
-                    dst[at + 1] = src[hi + i];
+                    dst[at] = map(src[lo + i]);
+                    dst[at + 1] = map(src[hi + i]);
                 }
             }
         }
     }
+}
+
+fn transpose(src: &[u8], dst: &mut [u8], n: usize, rows: usize) {
+    transpose_with(src, dst, n, rows, |b| b);
 }
 
 /// Repacks one expert from the checkpoint layout (`weight` `[n, k/2]`, `scale` `[n, k/32]`) into the device layout
@@ -68,7 +89,7 @@ pub fn pack(
     if let Some(&bad) = scale.iter().find(|s| !SCALES.contains(s)) {
         return Err(ScaleOutOfRange(bad));
     }
-    transpose(weight, packed, n, half);
+    transpose_with(weight, packed, n, half, |b| REMAP[b as usize]);
     transpose(scale, scales, n, blocks);
     Ok(())
 }

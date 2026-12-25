@@ -8,7 +8,8 @@ use std::error::Error;
 use common::{Rng, bytes, compare};
 use half::bf16;
 use hpu::{DType, Device, Graph, Stream};
-use yage_kernels::wide::{self, Read, Write, WriteLogits};
+use yage_kernels::smqa;
+use yage_kernels::wide::{self, Read, Read0, ReadOut, Write, WriteLogits};
 
 const HIDDEN: usize = 3072;
 const EPS: [f32; 2] = [1e-5, 1e-6];
@@ -35,8 +36,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         for (write, extra, reads) in
             [(false, false, 1), (false, false, 2), (true, false, 1), (true, false, 2), (true, true, 1), (true, true, 2)]
         {
-            let variant = Variant { tokens, write, extra, reads };
-            failed |= variant.check(&device, &stream, &mut rng)?;
+            for quant in [false, true] {
+                let variant = Variant { tokens, write, extra, reads, quant };
+                failed |= variant.check(&device, &stream, &mut rng)?;
+            }
         }
     }
     if failed {
@@ -51,11 +54,12 @@ struct Variant {
     write: bool,
     extra: bool,
     reads: usize,
+    quant: bool,
 }
 
 impl Variant {
     fn check(&self, device: &Device, stream: &Stream, rng: &mut Rng) -> Result<bool, Box<dyn Error>> {
-        let Variant { tokens, write, extra, reads } = *self;
+        let Variant { tokens, write, extra, reads, quant } = *self;
         let streams = rng.bf16s(tokens * 3 * HIDDEN, 2.0);
         let update = rng.bf16s(tokens * HIDDEN, 0.7);
         let extra_v = rng.bf16s(tokens * HIDDEN, 0.7);
@@ -77,14 +81,25 @@ impl Variant {
             None
         };
         let c_id = g.external("coeffs", DType::F32, &[wide::COEFFS as u64])?;
-        let mut read_ids = Vec::new();
-        for (r, &eps) in EPS.iter().enumerate().take(reads) {
-            let norm = g.external(&format!("norm{r}"), DType::BF16, &[h])?;
-            let out = g.external(&format!("out{r}"), DType::BF16, &[t, h])?;
-            read_ids.push(Read { norm, eps, out });
-        }
-        wide::step(&mut g, s_id, c_id, w, &read_ids)?;
-        let name = format!("example_wide_{tokens}_{}{}{reads}", u8::from(write), u8::from(extra));
+        let norm0 = g.external("norm0", DType::BF16, &[h])?;
+        let out0 = if quant {
+            ReadOut::Fp8 {
+                values: g.external("out0_f8", DType::F8E4M3, &[t, h])?,
+                scales: g.external("out0_s", DType::F32, &[t])?,
+            }
+        } else {
+            ReadOut::Bf16(g.external("out0", DType::BF16, &[t, h])?)
+        };
+        let read0 = Read0 { norm: norm0, eps: EPS[0], out: out0 };
+        let read1 = if reads == 2 {
+            let norm = g.external("norm1", DType::BF16, &[h])?;
+            let out = g.external("out1", DType::BF16, &[t, h])?;
+            Some(Read { norm, eps: EPS[1], out })
+        } else {
+            None
+        };
+        wide::step_quant(&mut g, s_id, c_id, w, read0, read1)?;
+        let name = format!("example_wide_{tokens}_{}{}{reads}_q{}", u8::from(write), u8::from(extra), u8::from(quant));
         let recipe = g.compile(&name)?;
 
         // The variant decides which of these tensors exist.
@@ -103,16 +118,41 @@ impl Variant {
         let read_args: Vec<(&[bf16], f32)> = (0..reads).map(|r| (&norms[r][..], EPS[r])).collect();
         let (want_streams, want_outs) = wide::reference(&streams, HIDDEN, &coeffs, write_args, &read_args);
         let mut failed = false;
-        let mut report = format!("T={tokens:<4} write={write:<5} extra={extra:<5} reads={reads}");
+        let mut report = format!("T={tokens:<4} write={write:<5} extra={extra:<5} reads={reads} q={}", u8::from(quant));
         if let Some(want) = want_streams {
             let bad = bits_differ(out.get("new_streams"), &want);
             report += &format!(" | streams: {bad} differ");
             failed |= bad != 0;
         }
-        for (r, want) in want_outs.iter().enumerate() {
-            let got: &[bf16] = out.get(&format!("out{r}"));
-            let (_, worst) = compare(got, want);
-            report += &format!(" | out{r}: {} differ (max {worst} ulp)", bits_differ(got, want));
+        if quant {
+            let got_f8: &[u8] = out.bytes("out0_f8");
+            let got_s: &[f32] = out.get("out0_s");
+            let mut max_rel = 0.0f64;
+            for t_i in 0..tokens {
+                let want_row = &want_outs[0][t_i * HIDDEN..(t_i + 1) * HIDDEN];
+                let mut err2 = 0.0f64;
+                let mut ref2 = 0.0f64;
+                for j in 0..HIDDEN {
+                    let elem = smqa::cache_element_at(j, HIDDEN);
+                    let got_v = f64::from(smqa::e4m3_value(got_f8[t_i * HIDDEN + j]) * got_s[t_i]);
+                    let want_v = f64::from(want_row[elem].to_f32());
+                    err2 += (got_v - want_v).powi(2);
+                    ref2 += want_v.powi(2);
+                }
+                max_rel = max_rel.max((err2 / ref2.max(1e-30)).sqrt());
+            }
+            report += &format!(" | fp8 rel_rms={max_rel:.3e}");
+            failed |= max_rel > 0.04;
+        } else {
+            let got: &[bf16] = out.get("out0");
+            let (_, worst) = compare(got, &want_outs[0]);
+            report += &format!(" | out0: {} differ (max {worst} ulp)", bits_differ(got, &want_outs[0]));
+            failed |= worst > 1;
+        }
+        if reads == 2 {
+            let got: &[bf16] = out.get("out1");
+            let (_, worst) = compare(got, &want_outs[1]);
+            report += &format!(" | out1: {} differ (max {worst} ulp)", bits_differ(got, &want_outs[1]));
             failed |= worst > 1;
         }
         println!("{report}");
