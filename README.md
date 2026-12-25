@@ -6,7 +6,7 @@ Its API is compatible with the OpenAI chat and text completion APIs. This is an 
 
 ## Features
 
-- **Small codebase:** The engine has about 12,500 lines of Rust and 4,700 lines of TPC C kernels.
+- **Small codebase:** The engine has about 14,600 lines of Rust and 6,300 lines of TPC C kernels.
 - **Batch serving:** The server runs many requests together. A new request can start while other requests run.
 - **Cache offload:** When the card memory is full, the server moves the cache of completed requests to host memory.
   A later prompt with the same start uses this cache again.
@@ -16,7 +16,7 @@ Its API is compatible with the OpenAI chat and text completion APIs. This is an 
 
 ![Speed of Yage and GaudiInfer for prompts from 512 to 512K tokens and for 1 to 8 streams](docs/images/comparison.png)
 
-Yage supports a context of up to 1M tokens. In one run, a prompt of 1,046,528 tokens had a prefill speed of 4,535 tokens/s.
+Yage supports a context of up to 1M tokens. On a cold 1,048,417-token prompt, the server reached 5,041–5,111 tokens/s prefill and 155–168 tokens/s speculative decode (2 drafts) with exact pass-key recall.
 
 We measured Yage and [GaudiInfer](https://github.com/JChen-318/GaudiInfer) (commit `d373111`) on the same Gaudi2 card,
 from the same model files, with the same requests. Each server had 8 slots and no prefix cache.
@@ -30,8 +30,8 @@ rounding of the vLLM version for NVIDIA Hopper GPUs. We did not compare Yage wit
 
 | Test text | Same most probable token | Mean loss: Yage | Mean loss: emulator |
 |---|---:|---:|---:|
-| 4,096 tokens | 97.8% | 1.7525 | 1.753 |
-| 32,768 tokens | 98.1% | 1.3296 | 1.3291 |
+| 4,096 tokens | 97.2% | 1.7552 | 1.753 |
+| 32,768 tokens | 97.7% | 1.3297 | 1.3291 |
 
 Yage also found a hidden key in a prompt of 1,048,410 tokens. The [status page](docs/STATUS.md#quality) gives the details.
 

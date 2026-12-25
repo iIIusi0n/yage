@@ -92,8 +92,9 @@ runs around them. `tpc-llvm-objdump -h` gives a kernel's `.text` size.
 
 ### 2.4 Number formats
 
-- Gaudi2's FP8 `fp8_143` is e4m3fn without its top binade (max 240, not 448). The converts take that binade one binade
-  lower, and `tpc/fp8.h` restores it; every e4m3fn code decodes exactly.
+- Gaudi2's FP8 `fp8_143` is e4m3fn without its top binade (max 240, not 448). Both the KV and index caches, the MTP
+  draft head, and SmoothQuant `gdp.proj` use native `fp8_143` directly (1-instruction hardware pack/unpack in
+  `tpc/fp8.h` with power-of-two group scales or per-row/per-channel scales).
 - `v_convert_f8_to_bf16_all_b` splits a byte vector into two BF16 vectors (even and odd bytes). Device byte order
   follows from it: within each chunk of 256 values, byte 2i holds value i and byte 2i+1 value 128 + i.
 - The FP8 → BF16 convert drops the sign of zero, and BF16 multiplies flush subnormals. Neither changes model outputs:
@@ -116,7 +117,11 @@ runs around them. `tpc-llvm-objdump -h` gives a kernel's `.text` size.
 - **MoE SRAM pipelining** on SynapseAI 1.24.2 required at least 64 rows per tile and a dequantized
   weights tensor under 4 GiB for `mxfp4_dequant_tiles → batch_gemm`. Keep each group at most 512 tiles.
   The measured W2 NN layout avoids a weight transpose. Confirm workspace and spill in traces after changes.
-- **FP8** `fp8_143 → F32` is useful for the MTP head. The target head and MXFP8 trunk linears use BF16 MME.
+- **FP8** `fp8_143 → F32` MME GEMM is used for the MTP draft head and the 32 SmoothQuant `gdp.proj` projections
+  (with compact rolled `fp8_rescale_bf16_small` for decode `T ≤ 16` and unrolled `fp8_rescale_bf16` for prefill
+  `T > 16`). All FFNs, sparse-MQA projections, `gdp.wo`, and the target `lm_head` stay BF16 MME (keeping squared-ReLU
+  activations and logits free of FP8 quantization bias; SynapseAI SRAM-pipelines FP8→BF16 unpack into BF16 MME,
+  but the MME BF16 weight port saturates at ~2.35 TB/s so W8A16 unpack→MME runs at 1.00× BF16).
 - **Indexer dots:** BF16 storage for the indexer's dot products flips selections near ties. Decode, verification
   and one-page prefill keep those outputs FP32; only prefill over several pages ranks BF16 dots (KERNELS.md, DSA
   selection).

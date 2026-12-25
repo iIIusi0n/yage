@@ -23,16 +23,19 @@ sync, binding generation and profiling tools.
 ## 2. Numerics on Gaudi2
 
 The ground truth is the reference fork's Hopper path: BF16 × BF16 matmuls with FP32 accumulation and weights
-dequantized exactly. Activations are quantized only in the sparse-MQA caches, the indexer and the MTP draft head.
+dequantized exactly. Activations are quantized in the sparse-MQA caches, the indexer, the MTP draft head, and the
+32 GDP input projections (`gdp.proj`), while all FFNs, sparse-MQA projections, `gdp.wo`, and the target `lm_head`
+remain BF16.
 
 | Part | On Gaudi2 |
 |---|---|
-| GDP projections, latent down/up, indexer `wk`, router, target lm_head | BF16 weights, MME GEMMs |
+| GDP input projections (`gdp.proj`) | Load-time SmoothQuant (`α = 0.5`) per-channel native `fp8_143` weights (`gdp.proj.fp8` + `.scales`), folding RMSNorm `γ` outliers into weight columns; fused per-row native `fp8_143` activations from `wide_*_q`; FP8 MME GEMM with FP32 accumulation and per-row × per-channel rescaling (`fp8_rescale_bf16{_small}`) |
+| `gdp.wo`, latent down/up, indexer `wk`, router, target `lm_head` | BF16 weights, MME GEMMs |
 | MXFP8 linears (sparse-MQA q/kv/o, indexer `wq_b`, shared expert, dense FFN, MTP linears) | `W_eff = e4m3(W/s)·s` rounded at load and held as BF16 (exact): the MME cannot use MXFP8 (FP8 max 240, no per-32 scales along K) |
-| Routed experts | Packed MXFP4 codes and e8m0 scales. TPC GEMVs at decode; tiled BF16 MME products for prefill at 128 tokens and above |
-| Sparse-MQA K/V | Hopper e4m3 bytes in device order with FP32 power-of-two scales |
-| DSA indexer | Block-contiguous native fp8_143 keys and queries, FP32 dots and exact top-k over those scores. Prompt steps over several cache pages rank BF16 dots instead (KERNELS.md, DSA selection) |
-| MTP draft head | A second, globally scaled fp8_143 weight matrix. Activations have a positive per-row scale, which cancels in argmax. The target verifies drafts with its BF16 head |
+| Routed experts | Packed MXFP4 codes (load-time bit-remapped for `brev.u8 + convert.f8_152` decode) and e8m0 scales. Per-slot TPC GEMVs at `T = 1`, 2-token shared-expert paired TPC GEMVs at `2 ≤ T < 128` (bit-exact with `T = 1`), and tiled BF16 MME products for prefill at 128 tokens and above |
+| Sparse-MQA K/V | Native Gaudi2 `fp8_143` bytes (max 240) in device order with FP32 power-of-two scales (1-instruction hardware pack/unpack) |
+| DSA indexer | Block-contiguous native `fp8_143` keys and queries, FP32 dots and exact top-k over those scores. Prompt steps over several cache pages rank BF16 dots instead (KERNELS.md, DSA selection) |
+| MTP draft head | A second, globally scaled `fp8_143` weight matrix; single-row (`T = 1`) draft passes read the first 163,840 vocabulary rows (480 MiB vs 768 MiB) without remapping IDs. Activations have a positive per-row scale, which cancels in argmax. The target verifies drafts with its full BF16 head |
 | Element-wise ops, norms, router, activations, combine | TPC kernels with the reference rounding points. See GAUDI2.md §2.3 for sampled error bounds |
 
 - **Precision belongs to the stage, not the batch size.** `Forward::smqa` quantizes indexer keys and queries before
@@ -50,9 +53,11 @@ dequantized exactly. Activations are quantized only in the sparse-MQA caches, th
 load-time transforms in parallel: MXFP8 rounding, expert repacking, the wide-residual coefficient tensors. Device
 layouts, outermost first (`nemochonk/src/weights.rs`, `yage-kernels/src/mxfp4.rs`):
 
-- GDP projection `[P, D]`: the rows of q, k, v, gate, decay and beta logits, so one GEMM yields all of them.
-- Experts: codes `[E, K/2, N]` and scales `[E, K/32, N]`, columns in device byte order within each group of 256
-  (byte j holds column j/2 + 128·(j%2); GAUDI2.md §2.4).
+- GDP projection `[P, D]`: the rows of q, k, v, gate, decay and beta logits, padded to a multiple of 128 and packed
+  at load with SmoothQuant (`α = 0.5`) into per-channel native `fp8_143` (`gdp.proj.fp8` + `.scales`, halving 3.65 GB
+  to 1.82 GB) while storing the compensated RMSNorm weight `gamma_eff` so one FP8 MME GEMM yields all channels.
+- Experts: codes `[E, K/2, N]` (bit-remapped at load for `brev.u8 + convert.f8_152` decode) and scales `[E, K/32, N]`,
+  columns in device byte order within each group of 256 (byte j holds column j/2 + 128·(j%2); GAUDI2.md §2.4).
 - Wide-residual steps: a 16-float coefficient tensor each.
 - MTP draft head: about 805 MB of packed weights beside the target's BF16 head.
 
@@ -77,10 +82,13 @@ context bucket. The server prepares all execution plans in memory before it list
   enclosing bucket when the limit falls between buckets): prompt chunks, padded batches, the configured verify
   width, MTP follow and draft passes, and every accepted prefix. A draft depth of zero skips MTP and verification.
   The scheduler cannot compile a missing shape. Diagnostic graphs with tensor taps run outside the server.
-- **Outputs:** the last row's logits and greedy token of each sequence (`Logits::Last`), or every row's for verify.
+- **Outputs:** the last row's logits, greedy token (`final.ids`), and compact filtered candidate row (`final.sample`,
+  8.3 KiB/row vs 1 MiB/row for full logits) of each sequence (`Logits::Last`), or every row's for verify.
   `Model::forward_greedy` runs the same target recipes as `Model::forward` and reads back one 32-bit token ID; the
-  server uses it at the end of prefill for a plain greedy request. Penalties, sampling and EOS masking use host
-  logits. Speculative generation downloads target and draft IDs with one sync and checks them in order.
+  server uses it at the end of prefill for a plain greedy request. Sampled decode and verify steps without penalties
+  run on-device candidate filtering (`yage_argmax_max` + `yage_logits_filter_{parts,merge}`), downloading 8.3 KiB/row
+  and falling back to full host logits only on overflow (> 1,024 candidates) or rare tail draws. Penalties still use
+  full host logits. Speculative generation downloads target and draft outputs with one sync and checks them in order.
 - **Decode** uses a prepared table of tensor addresses per recipe; rebound buffers and aliases are patched for one
   launch. Scratch growth invalidates the tables, so startup rebinds them once scratch sizes are final.
 - **Inputs:** token ids and positions go through a pinned upload ring (`Transfer::upload_queued`), so a step costs
@@ -95,14 +103,18 @@ mixer(xn) → [write attention; read FFN] → ffn(fi) → [write FFN; read next 
 
 In MoE blocks the routed half reads the shortcut taken at block input, so it does not wait for the mixer:
 
-- It is created before the mixer (`Forward::moe_experts`): the expert GEMVs on the TPC overlap the mixer's GEMMs on
-  the MME.
+- For decode and small batches (`T < 128`), it is created before the mixer (`Forward::moe_experts`): the expert
+  GEMVs on the TPC overlap the mixer's GEMMs on the MME, while `wide_*_q` fuses per-row FP8 quantization of GDP
+  mixer inputs so `gdp.proj` launches immediately without blocking MME/TPC overlap.
 - One GEMM against the weight `moe.gate_down` gives the router logits and the latent input (`moe::route` rounds
   it), so the experts' input does not queue behind the mixer's projection on the MME (GAUDI2.md §2.5).
-- The rest (`Forward::moe_latent_out`) goes where it delays the mixer least: up to two tokens run the experts'
-  second GEMM before the mixer and only its combine after; from three tokens the second GEMM follows the shared
-  expert's first GEMM. Steps that run the experts on the MME (128 tokens and up) keep them whole before the mixer.
-  The latent up projection follows.
+- At `2 ≤ T < 128`, `moe_pair` pairs duplicate expert selections across tokens so `moe_up_paired` and
+  `moe_down_paired` share MXFP4 weight loads while preserving the exact `T = 1` accumulation order.
+- The rest (`Forward::moe_latent_out`) splits `moe_down`'s four input chunks across `mixer_out`, `shared.w1` and
+  `shared.w2` at `T = 1` (`(1, 2)` GDP / `(2, 2)` SMQA) and `T = 2` (`(1, 1)`), finishing with fused
+  `moe_combine_norm`; at `3 ≤ T < 128` `moe_down_paired` stays unsplit under `shared.w2`. On chunked prefill GDP+MoE
+  blocks (`T ≥ 128`), GDP is emitted before the tiled MME experts (`gdp_first`) so GDP's TPC stages overlap MoE's
+  MME `batch_gemm`s. The latent up projection follows.
 
 ## 5. State
 
@@ -167,11 +179,14 @@ All per-sequence state lives in persistent tensors updated in place, declared as
   drafts; the sequence continues after the last accepted draft (GDP from its slot, cache rows past it overwritten
   later). Greedy acceptance compares device tokens; sampled acceptance takes a draft with probability p(draft), else
   samples p without it, which keeps the target's distribution.
-- **Sampler** (host, vLLM's order): penalties, temperature, min-p, top-k, top-p, then a draw. The total is an exact
-  sum over every token; only the tokens within 1e-5 of the best weight are listed and ordered, as far as the
-  filters and the draw reach. When a boundary falls among the unlisted tokens, the row is sampled again with all
-  of them listed; both ways pick the same token. A plain greedy request with a mask (`ignore_eos`) takes the
-  device's token unless it is masked. A batched step downloads the logits of its sampled rows in one transfer.
+- **Sampler** (device-assisted + host, vLLM's order): penalties, temperature, min-p, top-k, top-p, then a draw. For
+  sampled decode and speculative verify steps without penalties, `yage_logits_filter_{parts,merge}` computes the tail
+  probability sum and squeezes all head candidates above the floor threshold (`max_logit - floor_delta`, up to 1,024
+  tokens) into `final.sample` (8.3 KiB/row vs 1 MiB/row, cutting sampled PCIe D2H traffic by 126×); the host samples
+  or verifies directly from that compact row and falls back to full logits (with AVX2 tail accumulation) only on
+  overflow, a masked argmax, penalties, or a rare tail draw — producing the exact same token distribution. A plain
+  greedy request with a mask (`ignore_eos`) takes the device's token unless it is masked. A batched step downloads
+  only the needed IDs, filtered rows and full-logit rows in one transfer.
 
 **Prefix cache** (`engine::prefix`, `--prefix-cache-gb`):
 
