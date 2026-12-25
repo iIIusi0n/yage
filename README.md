@@ -33,7 +33,7 @@ rounding of the vLLM version for NVIDIA Hopper GPUs. We did not compare Yage wit
 | 4,096 tokens | 97.2% | 1.7552 | 1.753 |
 | 32,768 tokens | 97.7% | 1.3297 | 1.3291 |
 
-Yage also found a hidden key in a prompt of 1,048,410 tokens. The [status page](docs/STATUS.md#quality) gives the details.
+Yage also found a hidden key in a prompt of 1,048,417 tokens. The [status page](docs/STATUS.md#quality) gives the details.
 
 ## Requirements
 
