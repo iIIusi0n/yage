@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let images = images.into_inner();
     println!("prompt: {} tokens, {} images", prompt.len(), images.len());
 
-    let engine = Engine::start(dir, 1, engine::DEFAULT_MAX_CONTEXT, None, 0, |line| eprintln!("[engine] {line}"))?;
+    let engine = Engine::start(dir, 1, engine::DEFAULT_MAX_CONTEXT, None, 0, 1.0, |line| eprintln!("[engine] {line}"))?;
     let (tx, rx) = mpsc::channel();
     let params = if greedy {
         SamplingParams { temperature: 0.0, ..Default::default() }

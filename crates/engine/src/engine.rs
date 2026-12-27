@@ -103,13 +103,15 @@ impl Drop for Engine {
 impl Engine {
     /// Loads the model on a new thread (minutes) and returns once it serves: `sequences` requests at once, each of up
     /// to `max_context` tokens. `draft_depth` is the MTP tokens drafted per step (`None`: the default; 0: none) and
-    /// `prefix_cache` the bytes of host memory for prompt prefixes (0: none). Call `yage_kernels::register()` first.
+    /// `prefix_cache` the bytes of host memory for prompt prefixes (0: none). `memory_utilization` limits
+    /// the device memory allocated ([`hpu::Device::limit_memory`]). Call `yage_kernels::register()` first.
     pub fn start(
         model_dir: PathBuf,
         sequences: usize,
         max_context: usize,
         draft_depth: Option<usize>,
         prefix_cache: usize,
+        memory_utilization: f64,
         log: fn(&str),
     ) -> Result<Engine> {
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(usize, usize, bool)>>();
@@ -118,7 +120,7 @@ impl Engine {
             .name("engine".into())
             .spawn(move || {
                 let started = Instant::now();
-                let model = Model::load(&model_dir, sequences, max_context, |b, n| {
+                let model = Model::load_within(&model_dir, sequences, max_context, memory_utilization, |b, n| {
                     if b % 10 == 0 || b == n {
                         log(&format!("loaded {b}/{n} blocks ({:.0} s)", started.elapsed().as_secs_f64()));
                     }
