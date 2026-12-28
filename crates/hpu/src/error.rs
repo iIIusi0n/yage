@@ -11,8 +11,6 @@ pub enum Error {
     AlreadyAcquired,
     #[error("{what} out of range: offset {offset} + {bytes} bytes > size {size}")]
     OutOfRange { what: &'static str, offset: u64, bytes: u64, size: u64 },
-    #[error("device memory limit of {limit} bytes exceeded: {used} in use, {bytes} more requested")]
-    MemoryLimit { bytes: u64, used: u64, limit: u64 },
     /// A graph, recipe or launch that the caller described inconsistently.
     #[error("{0}")]
     Invalid(String),

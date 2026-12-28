@@ -32,21 +32,19 @@ Options:
                                 [default: {DEFAULT_DRAFT_DEPTH} drafted tokens]
   --prefix-cache-gb <n>         Host memory for prompt prefixes to resume from, 0 for none
                                 [default: a quarter of the host's memory]
-  --gpu-memory-utilization <ratio>
-                                Limit on the device memory allocated, as a fraction of the total [default: 1.0]
   -h, --help                    Print this help message
   -V, --version                 Print version",
     )
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 enum Action {
     Help,
     Version,
     Run(Args),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 struct Args {
     model_dir: PathBuf,
     host: String,
@@ -57,8 +55,6 @@ struct Args {
     max_context: usize,
     /// Bytes of host memory for the prefix cache.
     prefix_cache: usize,
-    /// The most of the device's memory to allocate, as a fraction.
-    memory_utilization: f64,
 }
 
 impl Args {
@@ -72,7 +68,6 @@ impl Args {
         let mut sequences = DEFAULT_SEQUENCES;
         let mut max_context = DEFAULT_MAX_CONTEXT;
         let mut prefix_cache: Option<usize> = None;
-        let mut memory_utilization = 1.0;
 
         while let Some(arg) = iter.next() {
             if arg == "-h" || arg == "--help" {
@@ -97,7 +92,6 @@ impl Args {
                 "--max-num-seqs" => sequences = number(&flag, &value()?)?,
                 "--max-model-len" => max_context = number(&flag, &value()?)?,
                 "--prefix-cache-gb" => prefix_cache = Some(gigabytes(&value()?)?),
-                "--gpu-memory-utilization" => memory_utilization = utilization(&value()?)?,
                 other => return Err(format!("unknown argument `{other}` (run with --help for usage)").into()),
             }
         }
@@ -107,17 +101,7 @@ impl Args {
             model_dir.file_name().map_or_else(|| "nemochonk".into(), |n| n.to_string_lossy().into_owned())
         });
         let prefix_cache = prefix_cache.unwrap_or_else(|| host_memory() / 4);
-        Ok(Action::Run(Args {
-            model_dir,
-            host,
-            port,
-            name,
-            draft_depth,
-            sequences,
-            max_context,
-            prefix_cache,
-            memory_utilization,
-        }))
+        Ok(Action::Run(Args { model_dir, host, port, name, draft_depth, sequences, max_context, prefix_cache }))
     }
 }
 
@@ -130,14 +114,6 @@ fn gigabytes(value: &str) -> Result<usize, String> {
     match value.parse::<f64>() {
         Ok(gb) if (0.0..=65536.0).contains(&gb) => Ok((gb * (1u64 << 30) as f64) as usize),
         _ => Err(format!("`--prefix-cache-gb`: `{value}` is not a size in gigabytes")),
-    }
-}
-
-/// A fraction of the device's memory: more than 0, at most 1.
-fn utilization(value: &str) -> Result<f64, String> {
-    match value.parse::<f64>() {
-        Ok(ratio) if ratio > 0.0 && ratio <= 1.0 => Ok(ratio),
-        _ => Err(format!("`--gpu-memory-utilization`: `{value}` is not a ratio above 0 and at most 1")),
     }
 }
 
@@ -211,15 +187,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let tekken = Arc::new(Tekken::open(cfg.model_dir.join("tekken.json"))?);
     log(&format!("loading {} ...", cfg.model_dir.display()));
-    let engine = Engine::start(
-        cfg.model_dir,
-        cfg.sequences,
-        cfg.max_context,
-        cfg.draft_depth,
-        cfg.prefix_cache,
-        cfg.memory_utilization,
-        log,
-    )?;
+    let engine = Engine::start(cfg.model_dir, cfg.sequences, cfg.max_context, cfg.draft_depth, cfg.prefix_cache, log)?;
     if tekken.vocab_size() > engine.vocab() {
         return Err(format!("tekken.json has {} tokens, the model {}", tekken.vocab_size(), engine.vocab()).into());
     }
@@ -266,24 +234,6 @@ mod tests {
         assert_eq!(cfg.draft_depth, Some(2));
         assert_eq!(cfg.prefix_cache, 3 << 29);
         assert!(parse(&["--model", "/m", "--prefix-cache-gb", "-1"]).is_err());
-    }
-
-    #[test]
-    fn cli_parses_gpu_memory_utilization() {
-        let ratio = |args: &[&str]| match parse(args) {
-            Ok(Action::Run(cfg)) => Ok(cfg.memory_utilization),
-            Ok(other) => panic!("expected Run, got {other:?}"),
-            Err(e) => Err(e.to_string()),
-        };
-        assert_eq!(ratio(&["--model", "/m"]), Ok(1.0));
-        assert_eq!(ratio(&["--model", "/m", "--gpu-memory-utilization", "0.85"]), Ok(0.85));
-        assert_eq!(ratio(&["--model", "/m", "--gpu-memory-utilization=1"]), Ok(1.0));
-        for bad in ["0", "-0.5", "1.01", "85", "nan", "inf", "", "most"] {
-            let err = ratio(&["--model", "/m", "--gpu-memory-utilization", bad]).unwrap_err();
-            assert!(err.contains("--gpu-memory-utilization"), "{bad}: {err}");
-        }
-        assert!(ratio(&["--model", "/m", "--gpu-memory-utilization"]).is_err());
-        assert!(usage().contains("--gpu-memory-utilization <ratio>"));
     }
 
     #[test]

@@ -21,14 +21,10 @@ impl DeviceBuffer {
     pub fn new(device: &Device, bytes: u64) -> Result<DeviceBuffer> {
         let mut address = 0;
         if bytes > 0 {
-            device.check_memory(bytes)?;
             // SAFETY: `address` is a valid out-pointer; reqAddr 0 lets the SDK choose.
             check(unsafe { sys::synDeviceMalloc(device.id(), bytes, 0, 0, &mut address) }, "synDeviceMalloc")?;
         }
-        let buffer = DeviceBuffer(Arc::new(Allocation { device: device.clone(), address, bytes }));
-        // The SDK may take more than `bytes`: past the limit, dropping `buffer` gives them back.
-        device.check_memory(0)?;
-        Ok(buffer)
+        Ok(DeviceBuffer(Arc::new(Allocation { device: device.clone(), address, bytes })))
     }
 
     pub(crate) fn address(&self) -> u64 {

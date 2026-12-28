@@ -160,16 +160,10 @@ fn cfg_depth(cfg: &Config) -> usize {
 impl Model {
     /// Loads the checkpoint in `dir` with state for `sequences` sequences of up to `max_context` tokens; the cache
     /// pages take the device memory left (but [`STEP_MEMORY`]). `progress` gets (blocks loaded, total).
-    pub fn load(dir: &Path, sequences: usize, max_context: usize, progress: impl FnMut(usize, usize)) -> Result<Model> {
-        Model::load_within(dir, sequences, max_context, 1.0, progress)
-    }
-
-    /// [`Model::load`] with the device memory limited to `memory_utilization` ([`Device::limit_memory`]).
-    pub fn load_within(
+    pub fn load(
         dir: &Path,
         sequences: usize,
         max_context: usize,
-        memory_utilization: f64,
         mut progress: impl FnMut(usize, usize),
     ) -> Result<Model> {
         if sequences == 0 || sequences > MAX_STEP_SEQUENCES {
@@ -182,7 +176,6 @@ impl Model {
         let cfg = Config::load(dir)?;
         let ckpt = Checkpoint::open(dir)?;
         let device = Device::acquire()?;
-        device.limit_memory(memory_utilization)?;
         let stream = Stream::new(&device)?;
         let evict_stream = Stream::new(&device)?;
         let evict_ready = Event::new_sync(&device)?;
@@ -209,8 +202,7 @@ impl Model {
         pool.pages = fit.min(1 + sequences * pages(max_context));
         if pool.pages < 1 + pages(max_context) {
             return Err(Error::Request(format!(
-                "{} GB of device memory left at a utilization of {memory_utilization}: too little for one sequence of \
-                 {max_context} tokens",
+                "{} GB of device memory left: too little for one sequence of {max_context} tokens",
                 free / 1_000_000_000
             )));
         }
